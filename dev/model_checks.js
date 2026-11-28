@@ -323,14 +323,33 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     const ratio = (await mass()) / m0;
     check('settling column: half the fine sand has settled out at t = h / (2 ws) (within 5%)', Math.abs(ratio - 0.5) < 0.025, 'remaining ' + (100 * ratio).toFixed(1) + '% at ' + tHalf.toFixed(2) + ' s, fall velocity ' + (ws * 100).toFixed(2) + ' cm/s');
   }
-  // 18. a steady river: the time-mean suspended profile follows Rouse for the model's own mean u*.
+  // 18. a steady river with the equilibrium supply: the time-mean suspended profile follows Rouse for
+  //     the model's own mean u*.
   //     At 2 cm cells the scheme's own discretization error is 10 to 20% (a 1D replica of the scheme
   //     shows the same and converges as cells shrink), so the check allows 25%.
   if (want('rouse')) {
     const rdx = +(process.env.FLUME_ROUSE_DX || dx);      // a finer grid, for a convergence look
     const rr = setCls(sandFlume(14, 0.6, rdx, () => 0.10), 0);
     await setup(rr, { type: 'river', h0: 0.40, q: 0.20, hout: 0.30, sediment: true, morfac: 1 });
-    const dtR = stepFor(rdx, 1.5), i = Math.round(11 / rdx); await M.debug.steps(Math.round(40 / dtR), dtR);
+    // a suspended profile fills the column over h^2 / K, about 100 s here: measure after 120 s
+    const dtR = stepFor(rdx, 1.5), i = Math.round(11 / rdx); await M.debug.steps(Math.round(120 / dtR), dtR);
+    if (process.env.FLUME_ROUSE_DIAG) {
+      // where and when: the profile's upper ratios at several positions and times
+      const P0 = M.debug.grainProps(0.0002).ws, rows = [];
+      for (const tEnd of [40, 120, 240]) {
+        if (M.t < tEnd) await M.debug.steps(Math.round((tEnd - M.t) / dtR), dtR);
+        const acc = {}; for (const x of [3, 7, 11, 13]) acc[x] = { C: new Float64Array(rr.nz), us: 0, h: 0, n: 0 };
+        for (let t = 0; t < 10; t += 0.5) { await M.debug.steps(Math.round(0.5 / dtR), dtR); const cs = await M.debug.read('cs'), u = await M.debug.read('ust'), e = await M.debug.read('eta');
+          for (const x of [3, 7, 11, 13]) { const ii = Math.round(x / rdx), a = acc[x]; for (let k = 0; k < rr.nz; k++) a.C[k] += cs[3 * (ii + rr.nx * k)]; a.us += u[ii]; a.h += e[ii]; a.n++; } }
+        const bb = await readBed(); const out = [];
+        for (const x of [3, 7, 11, 13]) { const a = acc[x], ii = Math.round(x / rdx), zb = bb.zs[ii], h = a.h / a.n - zb, P = P0 / (0.41 * a.us / a.n);
+          const kOf = (z) => Math.floor((zb + z) / rdx), rz = (k) => (k + 0.5) * rdx - zb, ka = kOf(0.15 * h), zA = rz(ka);
+          const r = [0.3, 0.5, 0.7].map(fz => { const k = kOf(fz * h), zz = rz(k), rouse = Math.pow(((h - zz) / zz) * (zA / (h - zA)), P); return (a.C[k] / a.C[ka] / rouse).toFixed(2); });
+          out.push('x ' + x + ': ' + r.join('/')); }
+        rows.push('t ' + tEnd + ' s (model/Rouse at 0.3h/0.5h/0.7h) ' + out.join(', '));
+      }
+      console.log(rows.join('\n'));
+    }
     const Cm = new Float64Array(rr.nz); let usS = 0, hS = 0, n = 0;
     for (let t = 0; t < 10; t += 0.25) { await M.debug.steps(Math.round(0.25 / dtR), dtR); const cs = await M.debug.read('cs'), u = await M.debug.read('ust'), e = await M.debug.read('eta'); for (let k = 0; k < rr.nz; k++) Cm[k] += cs[3 * (i + rr.nx * k)]; usS += u[i]; hS += e[i]; n++; }
     const b = await readBed(), zb = b.zs[i], h = hS / n - zb, P = M.debug.grainProps(0.0002).ws / (0.41 * usS / n);

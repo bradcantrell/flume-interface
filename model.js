@@ -450,7 +450,7 @@ fn nbr(c:u32, i:u32, k:u32, x: ptr<function, f32>) -> f32 {
         if (i > 0u) { let cn = c - 1u; if (typ[cn] == 1u) { let uw = u[i+W*k];
           let cw = select(face(cv(i32(i)+1, i32(k), q, C), C, cs[3u*cn+q]), face(cv(i32(i)-2, i32(k), q, cs[3u*cn+q]), cs[3u*cn+q], C), uw > 0.0);
           fw = uw*cw - kmix(k, us, zb, h)*(C - cs[3u*cn+q])/dx; } }
-        else { fw = min(u[i+W*k], 0.0)*C; }             // clear water in; outflow at the inlet carries C
+        else { fw = select(min(u[i+W*k], 0.0)*C, u[i+W*k]*C, prm.mode < 0.5 && spv(14u) > 0.5); }   // equilibrium supply: a river brings in what it carries (zero gradient, as for bedload); else clear water in
         var fN = 0.0;
         if (k + 1u < prm.nz) { let cn = c + N; if (typ[cn] == 1u) { let wn = w[i+N*(k+1u)] - ws;
           let cnf = select(face(cv(i32(i), i32(k)+2, q, cs[3u*cn+q]), cs[3u*cn+q], C), face(cv(i32(i), i32(k)-1, q, C), C, cs[3u*cn+q]), wn > 0.0);
@@ -685,13 +685,31 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
     // river (mode 0): the discharge q comes in over the wet depth at the inlet; the outlet passes
     // q plus a radiating correction toward the tailwater level (hout), so long waves leave.
     // wave (mode 1): piston paddle at x = 0, closed far end (the sponge takes the waves out).
-    bcU: K([['u', 'f'], ['solid', 'u'], ['tb', 'f'], ['eta', 'f']], `let W = prm.nx+1u; if (c >= W*prm.nz) {return;} let i = c % W; let k = c / W;
+    bcU: K([['u', 'f'], ['solid', 'u'], ['tb', 'f'], ['eta', 'f'], ['ks', 'f']], `let W = prm.nx+1u; if (c >= W*prm.nz) {return;} let i = c % W; let k = c / W;
       let z = (f32(k) + 0.5)*prm.dx; let ramp = min(tb[0]*prm.om, 1.0);
       if (i == 0u) {
         if (solid[prm.nx*k] != 0u) { u[c] = 0.0; return; }
         // every face with any part below the inlet surface e carries q / (e - zin); fluxX takes the
         // wet fraction of each face, so exactly q dt comes in per step
-        if (prm.mode < 0.5) { let e = max(eta[0], prm.zin + prm.dx); u[c] = select(0.0, prm.q*ramp/(e - prm.zin), f32(k)*prm.dx < e); }
+        // the river comes in with the log-law profile of its depth and the inlet bed's roughness (a
+        // conditioned inflow, as in a laboratory flume; a plug overstated the bed shear, and with it the
+        // pickup, at the inlet), scaled so the faces' wet parts carry exactly q
+        if (prm.mode < 0.5) {
+          let e = max(eta[0], prm.zin + prm.dx);
+          if (f32(k)*prm.dx >= e) { u[c] = 0.0; return; }
+          var kb = 0u; while (kb < prm.nz && solid[prm.nx*kb] != 0u) { kb++; }
+          let kw = select(0.0, ks[prm.nx*(kb - 1u)], kb > 0u);
+          var S = 0.0;
+          for (var kk = kb; kk < prm.nz; kk++) {
+            if (solid[prm.nx*kk] != 0u) { continue; }
+            let wf = clamp((e - f32(kk)*prm.dx)/prm.dx, 0.0, 1.0); if (wf <= 0.0) { break; }
+            let zr = (f32(kk) + 0.5*min(wf, 1.0))*prm.dx - prm.zin;
+            S += select(1.0, max(log(30.0*max(zr, 1e-4)/kw), 1.0), kw > 0.0)*wf*prm.dx;
+          }
+          let zr0 = (f32(k) + 0.5*min(clamp((e - f32(k)*prm.dx)/prm.dx, 0.0, 1.0), 1.0))*prm.dx - prm.zin;
+          let shp = select(1.0, max(log(30.0*max(zr0, 1e-4)/kw), 1.0), kw > 0.0);
+          u[c] = prm.q*ramp*shp/max(S, 1e-6);
+        }
         else {
           // piston paddle; with absorption it also corrects by the level it sees at its face, so
           // waves coming back from the flume are absorbed instead of re-reflected
@@ -1369,7 +1387,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       susBed: D('susBed', P0, [B.f, B.solid, B.bed, B.cell, B.cs, B.colx, B.ust, B.ustK, SPU], nx),
       sedCells: D('sedCells', P0, [B.solid, B.f, B.bed, B.cell, B.colx, B.tb, B.ks, B.cs, SPU], N),
       macU: D('macU', P0, [B.u, B.w, B.u2, B.uM, B.typ], NU), macW: D('macW', P0, [B.u, B.w, B.w2, B.wM, B.typ], NW),
-      bcU: D('bcU', P0, [B.u, B.solid, B.tb, B.eta], NU), bcW: D('bcW', P0, [B.w, B.solid], NW),
+      bcU: D('bcU', P0, [B.u, B.solid, B.tb, B.eta, B.ks], NU), bcW: D('bcW', P0, [B.w, B.solid], NW),
       spongeU: D('spongeU', P0, [B.u], NU), spongeW: D('spongeW', P0, [B.w], NW),
       rhs: D('rhs', P0, [B.typ, B.u, B.w, B.r, B.p, B.BU, B.BW], N),
       applyA: D('applyA0', P0, [B.typ, B.s, B.q, B.f, B.BU, B.BW], N),
