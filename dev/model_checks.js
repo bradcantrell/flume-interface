@@ -137,14 +137,19 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
   //    A sharp-cornered broad-crested weir (head about 0.1 to 0.3 of the crest length) has a
   //    discharge coefficient near 0.85, so E / 1.5 h_c near (1/0.85)^(2/3) = 1.11.
   if (want('weir')) {
-    const zb = 0.02, P = 0.20, q = 0.03, hc = Math.cbrt(q * q / g);
-    const rr = flume(8, 0.6, d1, (x, z) => (z < zb ? 4 : (x > 3 && x < 3.4 && z < zb + P) ? 1 : 0));
-    await setup(rr, { type: 'river', h0: zb + P + 1.6 * hc, q, hout: 0.05 });
-    const dt = stepFor(d1, 1.2); await M.debug.steps(Math.round(35 / dt), dt);
-    const [eUp] = await meanEta([2.0], 5, dt);
-    const H1 = eUp - zb - P, v = q / (eUp - zb), E = H1 + v * v / (2 * g), ratio = E / (1.5 * hc);
-    check('broad-crested weir: energy over the crest 1.03 to 1.20 times 1.5 h_c (discharge coefficient 0.76 to 0.96)', isFinite(ratio) && ratio > 1.03 && ratio < 1.20,
-      'E = ' + (E * 1000).toFixed(1) + ' mm, 1.5 h_c = ' + (1.5 * hc * 1000).toFixed(1) + ' mm, ratio ' + ratio.toFixed(3));
+    // at 2 and 1 cm cells: the handbook's discharge coefficient (about 0.85) puts the energy over the crest
+    // at about 1.10 times 1.5 h_c, and OpenFOAM's VoF on this weir gives 1.10 (audit I1)
+    const rows = []; let ok = true;
+    for (const [wdx, lo, hi] of [[0.02, 1.05, 1.13], [0.01, 1.08, 1.13]]) {
+      const zb = 0.02, P = 0.20, q = 0.03, hc = Math.cbrt(q * q / g);
+      const rr = flume(8, 0.6, wdx, (x, z) => (z < zb ? 4 : (x > 3 && x < 3.4 && z < zb + P) ? 1 : 0));
+      await setup(rr, { type: 'river', h0: zb + P + 1.6 * hc, q, hout: 0.05 });
+      const dt = stepFor(wdx, 1.2); await M.debug.steps(Math.round(35 / dt), dt);
+      const [eUp] = await meanEta([2.0], 5, dt);
+      const H1 = eUp - zb - P, v = q / (eUp - zb), E = H1 + v * v / (2 * g), ratio = E / (1.5 * hc);
+      ok = ok && isFinite(ratio) && ratio > lo && ratio < hi; rows.push((wdx * 100) + ' cm ' + ratio.toFixed(3) + ' (' + lo + '-' + hi + ')');
+    }
+    check('broad-crested weir: energy over the crest about 1.10 times 1.5 h_c (discharge coefficient near 0.85) at 2 and 1 cm cells', ok, rows.join(', '));
   }
 
   // 6. hydraulic jump below a sluice gate: the depth after the jump matches Belanger's conjugate
@@ -503,6 +508,55 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     const dv = (await volume(r)) / v0 - 1; M.particles = true;
     check("the page's stepping: a wall removed in front of 0.6 m of water keeps Courant under 0.8 and the volume within 0.1%", cmax < 0.8 && Math.abs(dv) < 0.001,
       frames + ' frames to 4 s, largest Courant ' + cmax.toFixed(2) + ', volume ' + (100 * dv).toFixed(3) + '%');
+  }
+
+  // 32. the jump at three tailwaters (0.9, 0.95 and 1.0 of the conjugate): the depth after it within
+  //     3% of the conjugate of the measured depth before it at each
+  if (want('jumptw')) {
+    const rows = []; let worst = 0;
+    for (const tw of [0.9, 0.95, 1.0]) {
+      const zb = 0.02, h1 = 0.04, q = 0.10, Fr = q / (h1 * Math.sqrt(g * h1)), h2 = h1 / 2 * (Math.sqrt(1 + 8 * Fr * Fr) - 1);
+      const rr = flume(8, 0.5, d1, (x, z) => (z < zb ? 4 : (x < 0.1 && z > zb + h1) ? 1 : 0));
+      await setup(rr, { type: 'river', h0: zb + h1, q, hout: tw * h2 });
+      const dt = stepFor(d1, 3.5); await M.debug.steps(Math.round(30 / dt), dt);
+      const xs = []; for (let x = 0.2; x < 7.8; x += 0.05) xs.push(x);
+      const eta = await meanEta(xs, 4, dt), dep = eta.map(e => e - zb), toe = xs.find((x, j) => dep[j] > (h1 + h2) / 2), jt = xs.indexOf(toe);
+      const seg = (a, b) => dep.slice(Math.max(0, jt + Math.round(a / 0.05)), Math.min(dep.length, jt + Math.round(b / 0.05)));
+      const before = toe ? Math.min(...seg(-1.0, 0)) : 1, aft = toe ? seg(1.0, 2.0) : [0], after = aft.reduce((x, y) => x + y, 0) / aft.length;
+      const FrB = q / (before * Math.sqrt(g * before)), h2B = before / 2 * (Math.sqrt(1 + 8 * FrB * FrB) - 1), err = toe ? after / h2B - 1 : 1;
+      worst = Math.max(worst, Math.abs(err)); rows.push(tw + ': ' + (after * 1000).toFixed(0) + ' vs ' + (h2B * 1000).toFixed(0) + ' mm (' + (100 * err).toFixed(1) + '%)');
+    }
+    check('hydraulic jump at tailwaters 0.9, 0.95 and 1.0 of the conjugate: depth after within 3% of Belanger at each', worst < 0.03, rows.join(', '));
+  }
+
+  // diagnostic (only with FLUME_ADV_DIAG): weir ratio at 2 and 1 cm, jump against Belanger at three
+  // tailwaters, with the semi-Lagrangian band (fluxSurf 0) and with flux form to the surface (1)
+  if (process.env.FLUME_ADV_DIAG) {
+    for (const fs of process.env.FLUME_ADV_DIAG.split(',').map(Number)) {
+      M.fluxSurf = fs; const out = [];
+      for (const wdx of [0.02, 0.01]) {
+        const zb = 0.02, P = 0.20, q = 0.03, hc = Math.cbrt(q * q / g);
+        const rr = flume(8, 0.6, wdx, (x, z) => (z < zb ? 4 : (x > 3 && x < 3.4 && z < zb + P) ? 1 : 0));
+        await setup(rr, { type: 'river', h0: zb + P + 1.6 * hc, q, hout: 0.05 });
+        const dt = stepFor(wdx, 1.2); await M.debug.steps(Math.round(35 / dt), dt);
+        const [eUp] = await meanEta([2.0], 5, dt), H1 = eUp - zb - P, v = q / (eUp - zb), E = H1 + v * v / (2 * g);
+        out.push('weir ' + (wdx * 100) + ' cm ' + (E / (1.5 * hc)).toFixed(3));
+      }
+      for (const tw of [0.9, 0.95, 1.0]) {
+        const zb = 0.02, h1 = 0.04, q = 0.10, Fr = q / (h1 * Math.sqrt(g * h1)), h2 = h1 / 2 * (Math.sqrt(1 + 8 * Fr * Fr) - 1);
+        const rr = flume(8, 0.5, d1, (x, z) => (z < zb ? 4 : (x < 0.1 && z > zb + h1) ? 1 : 0));
+        await setup(rr, { type: 'river', h0: zb + h1, q, hout: tw * h2 });
+        const dt = stepFor(d1, 3.5); await M.debug.steps(Math.round(30 / dt), dt);
+        const xs = []; for (let x = 0.2; x < 7.8; x += 0.05) xs.push(x);
+        const eta = await meanEta(xs, 4, dt), dep = eta.map(e => e - zb), toe = xs.find((x, j) => dep[j] > (h1 + h2) / 2), jt = xs.indexOf(toe);
+        const seg = (a, b) => dep.slice(Math.max(0, jt + Math.round(a / 0.05)), Math.min(dep.length, jt + Math.round(b / 0.05)));
+        const before = toe ? Math.min(...seg(-1.0, 0)) : 1, aft = toe ? seg(1.0, 2.0) : [0], after = aft.reduce((x, y) => x + y, 0) / aft.length;
+        const FrB = q / (before * Math.sqrt(g * before)), h2B = before / 2 * (Math.sqrt(1 + 8 * FrB * FrB) - 1);
+        out.push('jump tw ' + tw + ': toe ' + (toe ? toe.toFixed(2) : '-') + ' m, after ' + (after * 1000).toFixed(0) + ' vs ' + (h2B * 1000).toFixed(0) + ' mm (' + (100 * (after / h2B - 1)).toFixed(1) + '%)');
+      }
+      console.log('fluxSurf ' + fs + ': ' + out.join(' | '));
+    }
+    M.fluxSurf = null;
   }
 
   // 26. spray: a blob under half full in the air falls as a body should (it used to hang, its faces set to 0)

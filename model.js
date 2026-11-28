@@ -20,6 +20,9 @@
   // depth-scale mixing in river flow (audit C1): K(z) = KPAR kappa u* z (1 - z/h), shielded where the flow
   // resolves its own eddies; KPAR scales it (tuned against Keulegan's law)
   const KPAR_DEFAULT = 1.0;
+  // momentum near the surface (audit I1): flux form all the way to the surface, less u div(u), instead of
+  // the semi-Lagrangian band where any air is in the stencil; M.fluxSurf / M.divc switch it for tests
+  const ADVC = () => ({ FLUXSURF: M.fluxSurf != null ? M.fluxSurf : 1, DIVC: M.divc != null ? M.divc : 1 });
   const COMB = { S: 14, M: 600, P: 10, te: 1 / 60 };
   const WIRE = { W: 4, R: 16, K: 48 };                     // bubble wires: wires, timelines kept per wire, marks per timeline     // smoke comb: release points, ring length, pulse every P, release interval (s)
   const K_CG = 8;            // CG iterations per step (8 reaches the single-precision floor, see spike)
@@ -211,7 +214,7 @@ fn nbr(c:u32, i:u32, k:u32, x: ptr<function, f32>) -> f32 {
       var nearAir = false;
       for (var dk = -1; dk <= 1; dk++) { for (var di = -2; di <= 1; di++) { if (isAir(i32(i) + di, i32(k) + dk)) { nearAir = true; } } }
       let cmax = max(max(abs(u[c-1u]), abs(u[c])), max(abs(u[c+1u]), max(abs(w[i-1u+N*k]), abs(w[i+N*(k+1u)])))) * prm.dt / prm.dx;
-      if (nearAir || cmax > 0.45) {
+      if ((nearAir && FLUXSURF < 0.5) || cmax > 0.45) {
         let x = f32(i)*prm.dx; let z = (f32(k)+0.5)*prm.dx; let dt = prm.dt;
         let ww = 0.25*(w[i-1u+N*k] + w[i+N*k] + w[i-1u+N*(k+1u)] + w[i+N*(k+1u)]);
         let xm = x - 0.5*dt*u[c]; let zm = z - 0.5*dt*ww;
@@ -225,24 +228,26 @@ fn nbr(c:u32, i:u32, k:u32, x: ptr<function, f32>) -> f32 {
       var qw: f32; if (uw > 0.0) { var d1 = 0.0; if (i >= 2u) { d1 = u[c-1u] - u[c-2u]; } qw = u[c-1u] + 0.5*mm(d1, uc - u[c-1u]); }
                    else { qw = uc - 0.5*mm(uc - u[c-1u], u[c+1u] - uc); }
       // north and south faces are corners: w averaged over the two cells either side
-      var fluxN = 0.0; var fluxS = 0.0;
+      var fluxN = 0.0; var fluxS = 0.0; var dv = ue - uw;
       if (k + 1u < prm.nz) {
-        let vn = 0.5*(w[i-1u+N*(k+1u)] + w[i+N*(k+1u)]);
+        let vn = 0.5*(w[i-1u+N*(k+1u)] + w[i+N*(k+1u)]); dv += vn;
         var q: f32; if (vn > 0.0) { var dm = 0.0; if (k > 0u) { dm = uc - u[c-W]; } q = uc + 0.5*mm(dm, u[c+W] - uc); }
                     else { var dp = 0.0; if (k + 2u < prm.nz) { dp = u[c+2u*W] - u[c+W]; } q = u[c+W] - 0.5*mm(u[c+W] - uc, dp); }
         fluxN = vn*q; }
       if (k > 0u) {
-        let vs = 0.5*(w[i-1u+N*k] + w[i+N*k]);
+        let vs = 0.5*(w[i-1u+N*k] + w[i+N*k]); dv -= vs;
         var q: f32; if (vs > 0.0) { var dm = 0.0; if (k >= 2u) { dm = u[c-W] - u[c-2u*W]; } q = u[c-W] + 0.5*mm(dm, uc - u[c-W]); }
                     else { var dp = 0.0; if (k + 1u < prm.nz) { dp = u[c+W] - uc; } q = uc - 0.5*mm(uc - u[c-W], dp); }
         fluxS = vs*q; }
-      o[c] = uc - prm.dt/prm.dx*(ue*qe - uw*qw + fluxN - fluxS);`, MM + SAMPLE + AIR),
+      // flux form all the way to the surface (FLUXSURF), less u div(u) (DIVC): at the surface the
+      // face fluxes do not cancel as they would in a divergence-free interior
+      o[c] = uc - prm.dt/prm.dx*(ue*qe - uw*qw + fluxN - fluxS - DIVC*uc*dv);`, 'override FLUXSURF: f32 = 1.0;\noverride DIVC: f32 = 1.0;\n' + MM + SAMPLE + AIR),
     advFW: K([['u', 'f'], ['w', 'f'], ['o', 'f'], ['typ', 'u']], `let W = prm.nx+1u; let N = prm.nx; if (c >= N*(prm.nz+1u)) {return;} let i = c % N; let k = c / N;
       if (k == 0u || k == prm.nz) { o[c] = 0.0; return; }
       var nearAir = false;
       for (var dk = -2; dk <= 1; dk++) { for (var di = -1; di <= 1; di++) { if (isAir(i32(i) + di, i32(k) + dk)) { nearAir = true; } } }
       let cmax = max(max(abs(w[c-N]), abs(w[c])), max(abs(w[c+N]), max(abs(u[i+W*k]), abs(u[i+1u+W*(k-1u)])))) * prm.dt / prm.dx;
-      if (nearAir || cmax > 0.45) {
+      if ((nearAir && FLUXSURF < 0.5) || cmax > 0.45) {
         let x = (f32(i)+0.5)*prm.dx; let z = f32(k)*prm.dx; let dt = prm.dt;
         let uu = 0.25*(u[i+W*(k-1u)] + u[i+1u+W*(k-1u)] + u[i+W*k] + u[i+1u+W*k]);
         let xm = x - 0.5*dt*uu; let zm = z - 0.5*dt*w[c];
@@ -256,18 +261,18 @@ fn nbr(c:u32, i:u32, k:u32, x: ptr<function, f32>) -> f32 {
       var qs: f32; if (ws > 0.0) { var d1 = 0.0; if (k >= 2u) { d1 = w[c-N] - w[c-2u*N]; } qs = w[c-N] + 0.5*mm(d1, wc - w[c-N]); }
                    else { qs = wc - 0.5*mm(wc - w[c-N], w[c+N] - wc); }
       // east and west faces are corners: u averaged over the two cells above and below
-      var fluxE = 0.0; var fluxW = 0.0;
+      var fluxE = 0.0; var fluxW = 0.0; var dv = wn - ws;
       if (i + 1u < N) {
-        let ve = 0.5*(u[i+1u+W*(k-1u)] + u[i+1u+W*k]);
+        let ve = 0.5*(u[i+1u+W*(k-1u)] + u[i+1u+W*k]); dv += ve;
         var q: f32; if (ve > 0.0) { var dm = 0.0; if (i > 0u) { dm = wc - w[c-1u]; } q = wc + 0.5*mm(dm, w[c+1u] - wc); }
                     else { var dp = 0.0; if (i + 2u < N) { dp = w[c+2u] - w[c+1u]; } q = w[c+1u] - 0.5*mm(w[c+1u] - wc, dp); }
         fluxE = ve*q; }
       if (i > 0u) {
-        let vw = 0.5*(u[i+W*(k-1u)] + u[i+W*k]);
+        let vw = 0.5*(u[i+W*(k-1u)] + u[i+W*k]); dv -= vw;
         var q: f32; if (vw > 0.0) { var dm = 0.0; if (i >= 2u) { dm = w[c-1u] - w[c-2u]; } q = w[c-1u] + 0.5*mm(dm, wc - w[c-1u]); }
                     else { var dp = 0.0; if (i + 1u < N) { dp = w[c+1u] - wc; } q = wc - 0.5*mm(wc - w[c-1u], dp); }
         fluxW = vw*q; }
-      o[c] = wc - prm.dt/prm.dx*(wn*qn - ws*qs + fluxE - fluxW);`, MM + SAMPLE + AIR),
+      o[c] = wc - prm.dt/prm.dx*(wn*qn - ws*qs + fluxE - fluxW - DIVC*wc*dv);`, 'override FLUXSURF: f32 = 1.0;\noverride DIVC: f32 = 1.0;\n' + MM + SAMPLE + AIR),
     // MacCormack correction for the faces that took the semi-Lagrangian path (next to the surface
     // or at a high local Courant number): trace forward from the new value, correct by half the
     // round-trip error, and clamp to the four values around the departure point.
@@ -277,7 +282,7 @@ fn nbr(c:u32, i:u32, k:u32, x: ptr<function, f32>) -> f32 {
       var nearAir = false;
       for (var dk = -1; dk <= 1; dk++) { for (var di = -2; di <= 1; di++) { if (isAir(i32(i) + di, i32(k) + dk)) { nearAir = true; } } }
       let cmax = max(max(abs(u[c-1u]), abs(u[c])), max(abs(u[c+1u]), max(abs(w[i-1u+N*k]), abs(w[i+N*(k+1u)])))) * prm.dt / prm.dx;
-      if (!(nearAir || cmax > 0.45)) { o[c] = u2[c]; return; }
+      if (!((nearAir && FLUXSURF < 0.5) || cmax > 0.45)) { o[c] = u2[c]; return; }      // the band follows advFU's (flux form to the surface: no band)
       let x = f32(i)*prm.dx; let z = (f32(k)+0.5)*prm.dx; let dt = prm.dt;
       let ww = 0.25*(w[i-1u+N*k] + w[i+N*k] + w[i-1u+N*(k+1u)] + w[i+N*(k+1u)]);
       let xm = x - 0.5*dt*u[c]; let zm = z - 0.5*dt*ww;
@@ -290,13 +295,13 @@ fn nbr(c:u32, i:u32, k:u32, x: ptr<function, f32>) -> f32 {
       let fx = clamp(xd/prm.dx, 0.0, f32(prm.nx)); let fz = clamp(zd/prm.dx - 0.5, 0.0, f32(prm.nz) - 1.0);
       let i0 = min(u32(fx), prm.nx - 1u); let k0 = min(u32(fz), max(prm.nz, 2u) - 2u); let k1 = min(k0 + 1u, prm.nz - 1u);
       let a = u[i0+W*k0]; let b = u[i0+1u+W*k0]; let cc = u[i0+W*k1]; let d = u[i0+1u+W*k1];
-      o[c] = clamp(corr, min(min(a, b), min(cc, d)), max(max(a, b), max(cc, d)));`, SAMPLE + SAMPLE2U + AIR),
+      o[c] = clamp(corr, min(min(a, b), min(cc, d)), max(max(a, b), max(cc, d)));`, 'override FLUXSURF: f32 = 1.0;\noverride DIVC: f32 = 1.0;\n' + SAMPLE + SAMPLE2U + AIR),
     macW: K([['u', 'f'], ['w', 'f'], ['w2', 'f'], ['o', 'f'], ['typ', 'u']], `let W = prm.nx+1u; let N = prm.nx; if (c >= N*(prm.nz+1u)) {return;} let i = c % N; let k = c / N;
       if (k == 0u || k == prm.nz) { o[c] = w2[c]; return; }
       var nearAir = false;
       for (var dk = -2; dk <= 1; dk++) { for (var di = -1; di <= 1; di++) { if (isAir(i32(i) + di, i32(k) + dk)) { nearAir = true; } } }
       let cmax = max(max(abs(w[c-N]), abs(w[c])), max(abs(w[c+N]), max(abs(u[i+W*k]), abs(u[i+1u+W*(k-1u)])))) * prm.dt / prm.dx;
-      if (!(nearAir || cmax > 0.45)) { o[c] = w2[c]; return; }
+      if (!((nearAir && FLUXSURF < 0.5) || cmax > 0.45)) { o[c] = w2[c]; return; }
       let x = (f32(i)+0.5)*prm.dx; let z = f32(k)*prm.dx; let dt = prm.dt;
       let uu = 0.25*(u[i+W*(k-1u)] + u[i+1u+W*(k-1u)] + u[i+W*k] + u[i+1u+W*k]);
       let xm = x - 0.5*dt*uu; let zm = z - 0.5*dt*w[c];
@@ -307,7 +312,7 @@ fn nbr(c:u32, i:u32, k:u32, x: ptr<function, f32>) -> f32 {
       let fx = clamp(xd/prm.dx - 0.5, 0.0, f32(prm.nx) - 1.0); let fz = clamp(zd/prm.dx, 0.0, f32(prm.nz));
       let i0 = min(u32(fx), prm.nx - 2u); let k0 = min(u32(fz), prm.nz - 1u); let i1 = min(i0 + 1u, prm.nx - 1u);
       let a = w[i0+N*k0]; let b = w[i1+N*k0]; let cc = w[i0+N*(k0+1u)]; let d = w[i1+N*(k0+1u)];
-      o[c] = clamp(corr, min(min(a, b), min(cc, d)), max(max(a, b), max(cc, d)));`, SAMPLE + SAMPLE2W + AIR),
+      o[c] = clamp(corr, min(min(a, b), min(cc, d)), max(max(a, b), max(cc, d)));`, 'override FLUXSURF: f32 = 1.0;\noverride DIVC: f32 = 1.0;\n' + SAMPLE + SAMPLE2W + AIR),
     // ── sediment: the bed is a height zs per column over the erodible zone (zfix .. zcap) ──
     // sp: 0-2 grain d (m), 3-5 fall velocity (m/s), 6-8 critical Shields, 9 bed speed-up,
     //     10 porosity, 11 tan(angle of repose), 12 slope factor, 13 on, 14 feed, 15 s-1
@@ -1396,7 +1401,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       exUab: D('extrapU', P0, [B.u, B.uvA, B.u2, B.uvB, B.f], NU), exUba: D('extrapU', P0, [B.u2, B.uvB, B.u, B.uvA, B.f], NU),
       exWab: D('extrapW', P0, [B.w, B.wvA, B.w2, B.wvB, B.f], NW), exWba: D('extrapW', P0, [B.w2, B.wvB, B.w, B.wvA, B.f], NW),
       advU: D('advectU', P0, [B.u, B.w, B.u2], NU), advW: D('advectW', P0, [B.u, B.w, B.w2], NW),
-      advFU: D('advFU', P0, [B.u, B.w, B.u2, B.typ], NU), advFW: D('advFW', P0, [B.u, B.w, B.w2, B.typ], NW),
+      advFU: D('advFU', P0, [B.u, B.w, B.u2, B.typ], NU, ADVC()), advFW: D('advFW', P0, [B.u, B.w, B.w2, B.typ], NW, ADVC()),
       sedShear: D('sedShear', P0, [B.u, B.f, B.solid, B.bed, B.cell, B.qc, B.ust, SPU], nx),
       sedFlux: D('sedFlux', P0, [B.qc, B.bed, B.qb, SPU], nx + 1),
       sedExner: D('sedExner', P0, [B.qb, B.bed, B.colx, B.cell, SPU], nx),
@@ -1412,7 +1417,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       susAdv: D('susAdv', P0, [B.u, B.w, B.typ, B.cs, B.cs2, B.ustK, B.bed, B.eta, SPU], N),
       susBed: D('susBed', P0, [B.f, B.solid, B.bed, B.cell, B.cs, B.colx, B.ust, B.ustK, SPU], nx),
       sedCells: D('sedCells', P0, [B.solid, B.f, B.bed, B.cell, B.colx, B.tb, B.ks, B.cs, SPU], N),
-      macU: D('macU', P0, [B.u, B.w, B.u2, B.uM, B.typ], NU), macW: D('macW', P0, [B.u, B.w, B.w2, B.wM, B.typ], NW),
+      macU: D('macU', P0, [B.u, B.w, B.u2, B.uM, B.typ], NU, ADVC()), macW: D('macW', P0, [B.u, B.w, B.w2, B.wM, B.typ], NW, ADVC()),
       bcU: D('bcU', P0, [B.u, B.solid, B.tb, B.eta, B.ks, B.f], NU), bcW: D('bcW', P0, [B.w, B.solid], NW),
       spongeU: D('spongeU', P0, [B.u], NU), spongeW: D('spongeW', P0, [B.w], NW),
       rhs: D('rhs', P0, [B.typ, B.u, B.w, B.r, B.p, B.BU, B.BW], N),
