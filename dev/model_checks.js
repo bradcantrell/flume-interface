@@ -470,6 +470,41 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
       'U/u* ' + UuB.toFixed(1) + ' vs Keulegan ' + keu.toFixed(1) + ' (energy slope ' + (slope * 1e4).toFixed(2) + 'e-4 vs ' + (slopeK * 1e4).toFixed(2) + 'e-4); wall U/u* ' + a.Uu.toFixed(1) + ' at 10 m, ' + b.Uu.toFixed(1) + ' at 15 m' + (M.kpar != null ? ' (KPAR ' + M.kpar + ')' : ''));
   }
 
+  // 30. the paddle does not pump water in (audit I3). A piston paddle displaces water as it moves, so
+  //     the volume swings with its stroke (about S h / 2); pumping is the drift between two moments
+  //     at the same phase, 18 periods apart, after the ramp: within 0.1% of the volume
+  if (want('pump')) {
+    const rows = []; let worst = 0;
+    for (const absorb of [false, true]) {
+      const pdx = 0.02, T = 1.6, r = flume(20, 0.8, pdx, () => 0);
+      await setup(r, { type: 'wave', h0: 0.4, H: 0.10, T, farEnd: 'beach', absorb });
+      const dt = T / Math.ceil(T / (0.4 * pdx / 1.0)), v0 = await volume(r);
+      await M.debug.steps(Math.round(18 * T / dt), dt); const va = await volume(r);
+      await M.debug.steps(Math.round(18 * T / dt), dt); const vb = await volume(r);
+      const drift = (vb - va) / v0; worst = Math.max(worst, Math.abs(drift)); rows.push((absorb ? 'absorbing ' : 'plain ') + (100 * drift).toFixed(3) + '% over 18 periods');
+    }
+    check('the paddle does not pump water in: volume drift within 0.1% over 18 periods of 10 cm waves (same phase), with and without absorption', worst < 0.001, rows.join(', '));
+  }
+
+
+  // 31. the page's own stepping (M.frame, dt from the read-back top speed): a wall removed in front of
+  //     deep water keeps the Courant number under 0.8 and the volume within 0.1% (audit I7)
+  if (want('frameloop')) {
+    const fdx = 0.01, r = flume(6, 1.0, fdx, () => 0), nx = r.nx, nz = r.nz;
+    await setup(r, { type: 'wave', h0: 0.05, H: 0, T: 2, farEnd: 'wall', absorb: false });
+    const f = new Float32Array(nx * nz); for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) { const x = (i + 0.5) * fdx, z = (k + 0.5) * fdx; f[i + nx * k] = (z < 0.05 || (x < 1.5 && z < 0.6)) ? 1 : 0; }
+    M.debug.write('f', f); M.particles = false; M.settle = 10;
+    const v0 = await volume(r); let cmax = 0, frames = 0;
+    while (M.t < 4) {
+      M.frame(1 / 60, true); frames++;
+      await M.device.queue.onSubmittedWorkDone(); await new Promise(res => setTimeout(res, 1));
+      const sc = await M.debug.read('scal'); const co = sc[7] * M.dt / fdx; if (isFinite(co) && co > cmax) { cmax = co; if (process.env.FLUME_DEBUG) console.log('  Courant ' + co.toFixed(2) + ' at t ' + M.t.toFixed(3) + ' s, frame ' + frames + ', speed ' + sc[7].toFixed(2) + ' m/s, read vmax ' + M.vmax.toFixed(2) + ', dt ' + (M.dt * 1000).toFixed(2) + ' ms, steps ' + M.stepsFrame); }
+    }
+    const dv = (await volume(r)) / v0 - 1; M.particles = true;
+    check("the page's stepping: a wall removed in front of 0.6 m of water keeps Courant under 0.8 and the volume within 0.1%", cmax < 0.8 && Math.abs(dv) < 0.001,
+      frames + ' frames to 4 s, largest Courant ' + cmax.toFixed(2) + ', volume ' + (100 * dv).toFixed(3) + '%');
+  }
+
   // 26. spray: a blob under half full in the air falls as a body should (it used to hang, its faces set to 0)
   if (want('droplet')) {
     const ddx = 0.01, r = flume(2, 1.2, ddx, () => 0), nx = r.nx, nz = r.nz;

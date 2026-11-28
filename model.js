@@ -685,7 +685,7 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
     // river (mode 0): the discharge q comes in over the wet depth at the inlet; the outlet passes
     // q plus a radiating correction toward the tailwater level (hout), so long waves leave.
     // wave (mode 1): piston paddle at x = 0, closed far end (the sponge takes the waves out).
-    bcU: K([['u', 'f'], ['solid', 'u'], ['tb', 'f'], ['eta', 'f'], ['ks', 'f']], `let W = prm.nx+1u; if (c >= W*prm.nz) {return;} let i = c % W; let k = c / W;
+    bcU: K([['u', 'f'], ['solid', 'u'], ['tb', 'f'], ['eta', 'f'], ['ks', 'f'], ['f', 'f']], `let W = prm.nx+1u; if (c >= W*prm.nz) {return;} let i = c % W; let k = c / W;
       let z = (f32(k) + 0.5)*prm.dx; let ramp = min(tb[0]*prm.om, 1.0);
       if (i == 0u) {
         if (solid[prm.nx*k] != 0u) { u[c] = 0.0; return; }
@@ -717,16 +717,39 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
           var up = 0.5*prm.S*prm.om*sin(prm.om*t)*rw;
           if (prm.absorb > 0.5 && eta[0] > 0.0) {
             let h = max(prm.hin - prm.zin, prm.dx);
-            up -= sqrt(prm.g/h)*((eta[0] - prm.hin) - prm.amp*sin(prm.om*t)*rw);
+            up -= sqrt(prm.g/h)*((eta[0] - tb[1]) - prm.amp*sin(prm.om*t)*rw);
           }
-          u[c] = up;
+          // the face is fixed, so a crest's wet depth would carry more in than a trough takes out
+          // (a Stokes flux with no return, audit I3): scale by still depth over wet depth, so the
+          // paddle moves u_p h of water and has a zero mean
+          // wet depth as the inflow flux sees it: the water in the first column (fluxX takes each face's
+          // share from that column's cells), so the paddle moves exactly u_p hs
+          let hs = max(prm.hin - prm.zin, prm.dx); var hw = 0.0;
+          for (var kk = 0u; kk < prm.nz; kk++) { if (solid[prm.nx*kk] == 0u) { hw += clamp(f[prm.nx*kk], 0.0, 1.0)*prm.dx; } }
+          hw = max(hw, prm.dx);
+          u[c] = up*hs/hw;
         }
         return; }
       if (i == prm.nx) {
         if (solid[prm.nx-1u+prm.nx*k] != 0u || prm.mode > 0.5) { u[c] = 0.0; return; }
         let e = max(eta[prm.nx-1u], prm.zout + prm.dx); let dT = max(prm.hout - prm.zout, prm.dx);
         let uo = max(prm.q*ramp/dT + sqrt(prm.g/dT)*(e - prm.hout), 0.0);
-        u[c] = select(0.0, uo, z < e); return; }
+        if (z >= e) { u[c] = 0.0; return; }
+        // out with the log-law profile of the outlet's depth and bed (a plug overstated the bed shear
+        // and the pickup there, as at the inlet), with the same total outflow as a plug of uo
+        let io = prm.nx - 1u; var kb = 0u; while (kb < prm.nz && solid[io + prm.nx*kb] != 0u) { kb++; }
+        let kw = select(0.0, ks[io + prm.nx*(kb - 1u)], kb > 0u);
+        if (kw <= 0.0) { u[c] = uo; return; }
+        var S = 0.0; var Wt = 0.0;
+        for (var kk = kb; kk < prm.nz; kk++) {
+          if (solid[io + prm.nx*kk] != 0u) { continue; }
+          let wf = clamp((e - f32(kk)*prm.dx)/prm.dx, 0.0, 1.0); if (wf <= 0.0) { break; }
+          let zr = (f32(kk) + 0.5*wf)*prm.dx - prm.zout;
+          S += max(log(30.0*max(zr, 1e-4)/kw), 1.0)*wf*prm.dx; Wt += wf*prm.dx;
+        }
+        let wf0 = clamp((e - f32(k)*prm.dx)/prm.dx, 0.0, 1.0);
+        let shp = max(log(30.0*max((f32(k) + 0.5*wf0)*prm.dx - prm.zout, 1e-4)/kw), 1.0);
+        u[c] = uo*Wt*shp/max(S, 1e-6); return; }
       if (solid[i-1u+prm.nx*k] != 0u || solid[i+prm.nx*k] != 0u) { u[c] = 0.0; }`),
     bcW: K([['w', 'f'], ['solid', 'u']], `let N = prm.nx; if (c >= N*(prm.nz+1u)) {return;} let i = c % N; let k = c / N;
       if (k == 0u || k == prm.nz) { w[c] = 0.0; return; }
@@ -841,7 +864,10 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
       if (top < 0) { eta[i] = -1.0; return; }
       var above = 0.0; if (top + 1 < nz && solid[i + N*u32(top + 1)] == 0u) { above = f[i + N*u32(top + 1)]; }
       eta[i] = (f32(top) + f[i + N*u32(top)] + above)*prm.dx;`),
-    tick: K([['tb', 'f']], `if (c == 0u) { tb[0] += prm.dt; }`),
+    // the model clock, and (waves) the running mean level at the paddle over about three periods, so
+    // the absorbing paddle absorbs the waves and leaves the mean level (set-down) alone
+    tick: K([['tb', 'f'], ['eta', 'f']], `if (c == 0u) { tb[0] += prm.dt;
+      if (prm.mode > 0.5 && eta[0] > 0.0) { let Tm = 3.0*6.2831853/max(prm.om, 1e-3); tb[1] += (eta[0] - tb[1])*min(prm.dt/Tm, 1.0); } }`),
     // per column, for the measured section: discharge q (m2/s), water depth h (water volume per unit
     // width, so air pockets and overhangs count right) and the surface eta
     colQ: K([['u', 'f'], ['f', 'f'], ['solid', 'u'], ['eta', 'f'], ['egl', 'f']], `if (c >= prm.nx) {return;} let i = c; let N = prm.nx; let W = prm.nx + 1u;
@@ -1387,7 +1413,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       susBed: D('susBed', P0, [B.f, B.solid, B.bed, B.cell, B.cs, B.colx, B.ust, B.ustK, SPU], nx),
       sedCells: D('sedCells', P0, [B.solid, B.f, B.bed, B.cell, B.colx, B.tb, B.ks, B.cs, SPU], N),
       macU: D('macU', P0, [B.u, B.w, B.u2, B.uM, B.typ], NU), macW: D('macW', P0, [B.u, B.w, B.w2, B.wM, B.typ], NW),
-      bcU: D('bcU', P0, [B.u, B.solid, B.tb, B.eta, B.ks], NU), bcW: D('bcW', P0, [B.w, B.solid], NW),
+      bcU: D('bcU', P0, [B.u, B.solid, B.tb, B.eta, B.ks, B.f], NU), bcW: D('bcW', P0, [B.w, B.solid], NW),
       spongeU: D('spongeU', P0, [B.u], NU), spongeW: D('spongeW', P0, [B.w], NW),
       rhs: D('rhs', P0, [B.typ, B.u, B.w, B.r, B.p, B.BU, B.BW], N),
       applyA: D('applyA0', P0, [B.typ, B.s, B.q, B.f, B.BU, B.BW], N),
@@ -1399,7 +1425,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       projU: D('projU', P0, [B.typ, B.p, B.u, B.f, B.BU], NU), projW: D('projW', P0, [B.typ, B.p, B.w, B.f, B.BW], NW),
       fluxX: D('fluxX', P0, [B.f, B.u, B.flx, B.eta], NU), fluxZ: D('fluxZ', P0, [B.f, B.w, B.flx], NW),
       updX: D('updX', P0, [B.f, B.f0, B.u, B.flx, B.solid], N), updZ: D('updZ', P0, [B.f, B.f0, B.w, B.flx, B.solid], N),
-      surface: D('surface', P0, [B.f, B.solid, B.eta], nx), tick: D('tick', P0, [B.tb], 1),
+      surface: D('surface', P0, [B.f, B.solid, B.eta], nx), tick: D('tick', P0, [B.tb, B.eta], 1),
       colQ: D('colQ', P0, [B.u, B.f, B.solid, B.eta, B.egl], nx),
       speed: D('speed', P0, [B.u, B.w, B.typ, B.tmp], N),
       nut: D('nut', P0, [B.u, B.w, B.typ, B.nt], N),
@@ -1416,7 +1442,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
   };
 
   M.setRaster = function (raster) {
-    M.gen = (M.gen || 0) + 1;     // a design edit also outdates readbacks in flight
+    M.gen = (M.gen || 0) + 1; M.settle = 10;     // a design edit also outdates readbacks in flight, and the flow may change fast
     M.raster = raster;
     if (!M.ok || !M.S) return;
     const N = M.S.N, solid = new Uint32Array(N), m = raster.mat;
@@ -1520,7 +1546,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
   M.reset = function () {
     // readbacks already in flight carry the old run: bumping the generation makes them drop their
     // result when they land, so a restart is not painted over by the bed or surface it replaced
-    M.gen++;
+    M.gen++; M.settle = 10; M.dtPrev = 0;
     M.t = 0; M.etaHost = null; M.plantHost = null; M.dyeOn = false; M.zsHost = null; M.bedRange = [0, 0]; M.colHost = null;
     if (M.S) { const pz = new Float32Array(8 * (M.S.nT + M.S.nF)); for (let j = 0; j < M.S.nT + M.S.nF; j++) pz[8 * j + 6] = -1; M.device.queue.writeBuffer(M.S.B.P, 0, pz);
       const ps = new Float32Array(8 * M.S.nS); for (let j = 0; j < M.S.nS; j++) ps[8 * j + 6] = -1; M.device.queue.writeBuffer(M.S.B.PS, 0, ps); }
@@ -1532,7 +1558,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     for (let k = 0; k < nz; k++) { const fr = Math.min(Math.max((h0 - k * dx) / dx, 0), 1); if (fr <= 0) break; for (let i = 0; i < nx; i++) f[i + nx * k] = sol[i + nx * k] ? 0 : fr; }
     writeBed();
     const B = M.S.B, q = M.device.queue;
-    q.writeBuffer(B.f, 0, f); q.writeBuffer(B.u, 0, new Float32Array(M.S.NU)); q.writeBuffer(B.w, 0, new Float32Array(M.S.NW)); q.writeBuffer(B.tb, 0, new Float32Array(4));
+    q.writeBuffer(B.f, 0, f); q.writeBuffer(B.u, 0, new Float32Array(M.S.NU)); q.writeBuffer(B.w, 0, new Float32Array(M.S.NW)); q.writeBuffer(B.tb, 0, new Float32Array([0, M.p.h0, 0, 0]));
     // everything else the last run left in the water: suspended sand, dye in transit, turbulence,
     // the solver's working fields
     { const ce = M.device.createCommandEncoder();
@@ -1612,7 +1638,12 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
   function chooseDt() {
     const g = M.grid, c = Math.sqrt(G * Math.max(M.p.h0, g.dx));
     const vin = M.P ? Math.max(M.P.uin, M.P.uout, 0.5 * M.P.S * M.P.om) : 0;
-    const vref = Math.max(M.vmax, vin, 0.3 * c, 0.05);
+    // the top speed is read back a frame late: allow for it growing by a quarter and by what gravity
+    // can add over one frame's model time (audit I7: a removed wall reached Courant 4.9)
+    const fr = M.stepsFrame && M.dt ? M.stepsFrame * M.dt : 0;
+    // just after a restart or an edit nothing is known yet: assume the long-wave speed of the flume's height
+    const vset = M.settle > 0 ? Math.sqrt(G * g.nz * g.dx) : 0;
+    const vref = Math.max(1.25 * M.vmax + 3 * G * fr, vin, 0.3 * c, vset, 0.05);   // the read-back can be a few frames old
     return Math.min(CFL * g.dx / vref, 0.05);
   }
 
@@ -1621,12 +1652,14 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     if (!M.ok || !M.S) return;
     M.frameNo++;
     if (running && !M.busy) {
-      M.dt = chooseDt(); M.applyParams();
+      { const dn = chooseDt(); M.dt = M.dtPrev ? Math.min(dn, 2 * M.dtPrev) : dn; M.dtPrev = M.dt; } M.applyParams();   // the step may at most double from frame to frame
       const want = Math.min(dtWall, 0.05) * (M.p.speed || 1);
       // never queue more than about 40 ms of GPU work in one frame (a slow GPU must not trip
       // the browser's watchdog); the first frame does one step to measure
       const budget = M.msStep > 0 ? Math.max(1, Math.floor(40 / M.msStep)) : 1;
-      const n = Math.max(1, Math.min(M.maxSteps || 10, budget, Math.ceil(want / M.dt)));
+      // just after a restart or an edit the flow can change fast: single steps until the speed is known
+      const n = M.settle > 0 ? 1 : Math.max(1, Math.min(M.maxSteps || 10, budget, Math.ceil(want / M.dt)));
+      if (M.settle > 0) M.settle--;
       const enc = M.device.createCommandEncoder();
       for (let j = 0; j < n; j++) encodeStep(enc, M.stepCount = (M.stepCount || 0) + 1);
       encodeDiag(enc);
@@ -1635,7 +1668,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       M.busy = true; const t0 = performance.now();
       M.device.queue.onSubmittedWorkDone().then(() => { M.msStep = (performance.now() - t0) / n; M.busy = false; }, () => { M.busy = false; });
     }
-    if (M.frameNo % 6 === 0 && !M.readBusy) readScalars();
+    if (!M.readBusy) readScalars();                // every frame: the step follows the flow without lag
     if (M.wantSection && M.frameNo % 10 === 3 && !M.colBusy) readColumns();
     // particles once a frame, by the model time this frame advanced (0 when paused)
     M.stepParticles(running && M.lastAdvance ? M.lastAdvance : 0);
