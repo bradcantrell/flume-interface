@@ -49,6 +49,40 @@
   .btns button, button.wide { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 5px 9px; font: inherit; cursor: pointer; }
   .btns button:hover, button.wide:hover { border-color: var(--dim); }
   button.primary { background: var(--accent); color: #1b1408; border-color: var(--accent); font-weight: 600; }
+  /* ── the sediment interfaces' look (river, coast): Courier, a dark sidebar, small spaced section
+     labels, amber values and accents, outlined controls; sized like their enlarged sidebar ── */
+  :root { --bg: #000; --panel: #0c0c18; --panel2: #141424; --line: rgba(255,255,255,0.12); --text: rgba(255,255,255,0.78); --dim: rgba(255,255,255,0.42); --accent: rgba(255,200,100,0.85); }
+  html, body { font: 12px/1.45 'Courier New', monospace; }
+  aside { width: 329px; background: var(--panel); border-left: 1px solid rgba(255,255,255,0.06); padding: 12px 12px 20px; }
+  h1 { font-size: 13px; letter-spacing: 0.06em; color: rgba(255,255,255,0.85); font-weight: bold; }
+  h2 { font-size: 10px; letter-spacing: 2px; color: rgba(255,255,255,0.32); font-weight: bold; margin: 14px 0 6px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.06); }
+  .row label { color: rgba(255,255,255,0.5); }
+  .hv { color: rgba(255,200,100,0.8); }
+  input[type=number], select { background: #161616; color: rgba(255,255,255,0.78); border: 1px solid rgba(255,255,255,0.14); border-radius: 2px; padding: 2px 4px; font: 12px 'Courier New', monospace; }
+  input[type=range] { accent-color: rgba(255,200,100,0.75); }
+  .btns button, button.wide { background: transparent; color: rgba(255,255,255,0.7); border: 1px solid rgba(255,255,255,0.18); border-radius: 2px; padding: 4px 9px; font: 12px 'Courier New', monospace; letter-spacing: 0.03em; }
+  .btns button:hover, button.wide:hover { border-color: rgba(255,200,100,0.55); color: rgba(255,200,100,0.9); }
+  button.primary { background: rgba(255,200,100,0.1); color: rgba(255,200,100,0.92); border-color: rgba(255,200,100,0.5); font-weight: bold; }
+  .toggles button { border-radius: 2px; font: 11px 'Courier New', monospace; }
+  .toggles button.on { color: rgba(255,200,100,0.92); border-color: rgba(255,200,100,0.45); background: rgba(255,200,100,0.08); }
+  #site-tabs .tab { font-size: 10px; }
+  #toolbar { background: rgba(12,12,24,0.88); border-color: rgba(255,255,255,0.1); border-radius: 4px; }
+  #toolbar button { border-radius: 3px; color: rgba(255,255,255,0.72); }
+  #toolbar button.on { background: rgba(255,200,100,0.16); color: rgba(255,200,100,0.95); box-shadow: inset 0 0 0 1px rgba(255,200,100,0.5); }
+  #keys { font-size: 11px; }
+  #guide-btn, #guide-card, #guide-nav button, #history .keep { font-family: 'Courier New', monospace; }
+  #hint { font-size: 12px; left: 92px; }      /* clear of the guide button */
+  #stats .hv { color: rgba(255,200,100,0.82); }
+  /* the readouts, as an overlay in the flume window's upper right: one line rolled up, all unrolled */
+  #stats-box { position: absolute; top: 12px; right: 12px; z-index: 6; max-width: min(380px, calc(100% - 24px)); background: rgba(12,12,24,0.86); border: 1px solid rgba(255,200,100,0.22);
+    border-radius: 4px; padding: 6px 10px; font: 12px/1.55 'Courier New', monospace; color: rgba(255,255,255,0.55); box-shadow: 0 4px 16px rgba(0,0,0,0.45); }
+  #stats-head { display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
+  #stats-box:not(.rolled) #stats-head { justify-content: flex-end; }
+  #stats-line { white-space: nowrap; }
+  #stats-toggle { border: 0; background: none; color: rgba(255,200,100,0.8); font: 12px 'Courier New', monospace; cursor: pointer; padding: 0 2px; }
+  #stats-box.rolled #stats { display: none; }
+  #stats-box:not(.rolled) #stats-line { display: none; }
+  #stats .row { margin: 1px 0; gap: 14px; }
   /* THE GUIDE: a walkthrough that lights up one part of the page at a time (see THE GUIDE) */
   #guide-btn { position: fixed; left: 12px; bottom: 10px; z-index: 1001; font: 11px system-ui, sans-serif; letter-spacing: .03em; cursor: pointer;
     padding: 5px 11px; border-radius: 14px; border: 1px solid rgba(255,200,100,0.45); background: rgba(12,14,20,0.92); color: rgba(255,200,100,0.85); }
@@ -124,6 +158,7 @@
     </div>
     <div id="hint"></div>
     <div id="history" hidden></div>
+    <div id="stats-box" class="rolled"><div id="stats-head" title="Click to show all the readouts, or roll them up to one line"><span id="stats-line"></span><button id="stats-toggle" aria-expanded="false" aria-controls="stats">▾</button></div><div id="stats"></div></div>
     <div id="gauges" hidden><canvas id="gauge-cv"></canvas><div id="gauge-legend"></div><div id="gauge-tip" hidden></div></div>
   </div>
   <button id="guide-btn" aria-expanded="false" aria-controls="guide" title="A walkthrough of the interface (?)">? guide</button>
@@ -186,8 +221,6 @@
     </div>
     <div id="site-slot"></div>
 
-    <h2>Readouts</h2>
-    <div id="stats"></div>
 
     <div id="keys">
       <kbd>Space</kbd> run/pause &middot; <kbd>R</kbd> restart &middot; <kbd>1</kbd>–<kbd>9</kbd> tools &middot; <kbd>?</kbd> guide<br>
@@ -661,7 +694,7 @@ function drawSection(c) {
   }
   c.restore(); c.setLineDash([]);
   // labels: small type in each line's colour, nudged apart so none overlap
-  c.font = '10.5px system-ui, sans-serif'; c.textBaseline = 'alphabetic';
+  c.font = "11px 'Courier New', monospace"; c.textBaseline = 'alphabetic';
   labels.sort((a, b) => a.y - b.y);
   const placed = [];
   for (const L of labels) {
@@ -683,7 +716,7 @@ function drawDims(c) {
   const [X0, Y0] = w2s(0, DOMAIN.H), [X1, Y1] = w2s(DOMAIN.L, 0);
   const sx = niceStep(90 / view.s), sz = niceStep(40 / (view.s * view.ve));
   const xr = Math.max(Math.min(X0, view.cw - 60), 52), yr = Math.min(Math.max(Y1, 40), view.ch - 22);
-  c.font = '10.5px system-ui, sans-serif'; c.lineWidth = 1;
+  c.font = "11px 'Courier New', monospace"; c.lineWidth = 1;
   c.strokeStyle = 'rgba(215,222,230,0.55)'; c.fillStyle = 'rgba(215,222,230,0.75)';
   // z: ticks pointing left of the flume edge, labels to their left
   c.textAlign = 'right'; c.textBaseline = 'middle'; c.beginPath();
@@ -958,7 +991,7 @@ function drawUI(now) {
   for (const g of scene.gauges) {
     const [Xg] = w2s(g.x, 0), col = gaugeColor(g);
     c.save(); c.setLineDash([4, 4]); c.strokeStyle = col; c.lineWidth = 1.5; c.beginPath(); c.moveTo(Math.round(Xg) + 0.5, Y0); c.lineTo(Math.round(Xg) + 0.5, Y1); c.stroke(); c.restore();
-    c.fillStyle = 'rgba(215,222,230,0.95)'; c.font = '11px system-ui, sans-serif'; c.textAlign = 'center'; c.fillText('G' + (scene.gauges.indexOf(g) + 1), Xg, Y0 - 6);
+    c.fillStyle = 'rgba(215,222,230,0.95)'; c.font = "11px 'Courier New', monospace"; c.textAlign = 'center'; c.fillText('G' + (scene.gauges.indexOf(g) + 1), Xg, Y0 - 6);
     const d = gaugeData.get(g.id);
     if (d && d.e.length) { const [, Yl] = w2s(g.x, d.e[d.e.length - 1]); c.fillStyle = col; c.beginPath(); c.arc(Xg, Yl, 4, 0, 6.2832); c.fill(); c.strokeStyle = '#0d1116'; c.lineWidth = 1.5; c.stroke(); }
   }
@@ -983,7 +1016,7 @@ function drawScale(c) {
   const len = niceStep(110 / view.s), px = len * view.s, X = view.cw - px - 24, Y = view.ch - 22;
   c.strokeStyle = 'rgba(215,222,230,0.8)'; c.fillStyle = 'rgba(215,222,230,0.85)'; c.lineWidth = 1.5;
   c.beginPath(); c.moveTo(X, Y - 4); c.lineTo(X, Y); c.lineTo(X + px, Y); c.lineTo(X + px, Y - 4); c.stroke();
-  c.font = '11px system-ui, sans-serif'; c.textAlign = 'center'; c.fillText(fmtLen(len), X + px / 2, Y - 7);
+  c.font = "11px 'Courier New', monospace"; c.textAlign = 'center'; c.fillText(fmtLen(len), X + px / 2, Y - 7);
   c.textAlign = 'right'; c.fillStyle = 'rgba(135,150,165,0.95)';
   c.fillText(view.ve > 1.05 ? 'vertical × ' + (+view.ve.toFixed(1)) : 'true scale', view.cw - 24, Y + 14);
 }
@@ -1274,7 +1307,13 @@ let statsAt = 0;
 function updateStats(now) {
   if (now - statsAt < 250) return; statsAt = now;
   const rows = (model && model.readouts ? model.readouts() : []).concat([['shapes', String(scene.shapes.length)]]);
-  document.getElementById('stats').innerHTML = rows.map(([a, b]) => `<div class="row"><span>${a}</span><span>${b}</span></div>`).join('');
+  document.getElementById('stats').innerHTML = rows.map(([a, b]) => `<div class="row"><span>${a}</span><span class="hv">${b}</span></div>`).join('');
+  // rolled up: the time, how fast the model runs, and (with a moving bed) how far the bed has moved
+  const get = (k) => { const r = rows.find(x => x[0] === k); return r ? r[1] : null; };
+  const parts = [get('time'), get('speed') ? get('speed').replace(' × real time', '× real time') : null];
+  const bed = get('bed'); if (bed) { const m = bed.match(/change (.*)$/); if (m) parts.push('bed ' + m[1]); }
+  if (!running) parts.push('paused');
+  document.getElementById('stats-line').textContent = parts.filter(Boolean).join(' · ');
 }
 
 // ───────── run history (memory, level 2) ─────────
@@ -1391,7 +1430,7 @@ const GUIDE_STEPS = [
   { title: 'Material', target: sidebarSection('Material'), text: '<p>What the drawing tools draw with. Solid for concrete and rock, porous for rubble and reefs, plants for vegetation that bends in the flow, and sediment for a bed that can move. Each has a few properties, such as stone size or how stiff the stems are.</p>' },
   { title: 'Bed', target: sidebarSection('Bed'), text: '<p>The floor of the flume and what it is made of. Flatten it, give it a slope or smooth it. With the bed tool you can drag its points directly in the drawing.</p>' },
   { title: 'Scene', target: sidebarSection('Scene'), text: '<p>Undo, save the flume to a file and open it again, save an image or record a video. The OpenFOAM export writes the same flume as a case for a full simulation.</p>' },
-  { title: 'Readouts', target: sidebarSection('Readouts'), text: '<p>The model time, the grid, the top speed and how fast the model runs compared with real time, and how much the bed has changed.</p>' },
+  { title: 'Readouts', target: '#stats-box', text: '<p>In the corner of the flume, one line shows the model time, how fast it runs compared with real time, and how far the bed has moved. Click it to see all the readouts, such as the grid, the top speed and the water volume, and click again to roll them up.</p>' },
   { title: 'Moving around', target: '#keys', text: '<p>The wheel zooms. Drag with the middle mouse button or use the arrow keys to pan, which also works on a trackpad. Alt (Option on a Mac) and the wheel change the vertical exaggeration, and pressing 0 fits the whole flume again.</p><p>Press ? at any time to open this guide.</p>' },
 ];
 function guideElements(st) {
@@ -1570,6 +1609,10 @@ function wire() {
   cvUi.addEventListener('dblclick', () => { if (tool === 'poly') { if (polyPts) polyPts.pop(); finishPoly(); } });
   cvUi.addEventListener('contextmenu', (e) => e.preventDefault());
   cvUi.addEventListener('wheel', (e) => { e.preventDefault(); const f = Math.exp(-e.deltaY * 0.0015); if (e.altKey) setVE(e.offsetX, e.offsetY, f); else zoomAt(e.offsetX, e.offsetY, f); }, { passive: false });
+  { const box = $('stats-box'), tg = $('stats-toggle'), KEY = 'flume-stats-rolled';
+    const set = (rolled) => { box.classList.toggle('rolled', rolled); tg.textContent = rolled ? '▾' : '▴'; tg.setAttribute('aria-expanded', String(!rolled)); try { localStorage.setItem(KEY, rolled ? '1' : '0'); } catch (e) {} };
+    let r0 = true; try { const v = localStorage.getItem(KEY); if (v != null) r0 = v === '1'; } catch (e) {}
+    set(r0); $('stats-head').addEventListener('click', () => set(!box.classList.contains('rolled'))); }
   window.addEventListener('keydown', guideKey, true);      // capture: the guide's keys come first
   window.addEventListener('keydown', onKey);
   mountGuide();
