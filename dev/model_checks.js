@@ -177,8 +177,13 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     const Eb = zb + before + q * q / (2 * g * before * before), Ea = zb + after + q * q / (2 * g * after * after);
     const dBal = Eb - Ea, dCls = toe ? Math.pow(after - before, 3) / (4 * before * after) : 0, dE = mk ? mk.z0 - mk.z1 : 0;
     const lo = 0.9 * Math.min(dBal, dCls), hi = 1.1 * Math.max(dBal, dCls);
-    check('measured section: the energy loss marked at the jump lies between the two textbook estimates (within 10%), at the jump', mk && dE > lo && dE < hi && toe > mk.x0 - 0.3 && toe < mk.x1 + 0.3 && mk.x1 - mk.x0 < 2.0,
-      (process.env.FLUME_DEBUG ? JSON.stringify(sec.marks.map(m => [m.x0.toFixed(2), m.x1.toFixed(2), ((m.z0 - m.z1) * 1000).toFixed(1)])) + ' ' : '') + 'marked ' + (dE * 1000).toFixed(1) + ' mm over ' + (mk ? mk.x0.toFixed(2) + '-' + mk.x1.toFixed(2) + ' m' : '-') + ', energy balance ' + (dBal * 1000).toFixed(1) + ' mm, classical ' + (dCls * 1000).toFixed(1) + ' mm, toe ' + (toe ? toe.toFixed(2) : '-') + ' m');
+    // the jump's extent from the time-mean depths: from where the depth starts to rise above the jet
+    // (1.2 y1) to where it nearly reaches the depth after the jump (0.9 y2); the mark must overlap it
+    // (taken from the same column average the mark is drawn from, so a jump still drifting is seen once)
+    const Hc = M.colHost, depC = (x) => Hc.eta[Math.round(x / d1)] - zb, xsC = []; for (let x = 0.5; x < 7.5; x += 0.02) xsC.push(x);
+    const jStart = xsC.find((x) => depC(x) > 1.2 * before && depC(x + 0.3) > depC(x)), jEnd = jStart != null ? xsC.find((x) => x > jStart && depC(x) > 0.9 * after) : NaN;
+    check('measured section: the energy loss marked at the jump lies between the two textbook estimates (within 10%), on the jump', mk && dE > lo && dE < hi && mk.x1 > jStart - 0.15 && mk.x0 < jEnd + 0.15 && mk.x1 - mk.x0 < 2.0,
+      (process.env.FLUME_DEBUG ? JSON.stringify(sec.marks.map(m => [m.x0.toFixed(2), m.x1.toFixed(2), ((m.z0 - m.z1) * 1000).toFixed(1)])) + ' ' : '') + 'marked ' + (dE * 1000).toFixed(1) + ' mm over ' + (mk ? mk.x0.toFixed(2) + '-' + mk.x1.toFixed(2) + ' m' : '-') + ' (jump ' + (jStart || 0).toFixed(2) + '-' + (jEnd || 0).toFixed(2) + ' m), energy balance ' + (dBal * 1000).toFixed(1) + ' mm, classical ' + (dCls * 1000).toFixed(1) + ' mm, toe ' + (toe ? toe.toFixed(2) : '-') + ' m');
   }
 
   // 7. porous block across the whole flume: head drop = integral of (A u + B u^2)/g, superficial u
@@ -322,13 +327,14 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
   //     At 2 cm cells the scheme's own discretization error is 10 to 20% (a 1D replica of the scheme
   //     shows the same and converges as cells shrink), so the check allows 25%.
   if (want('rouse')) {
-    const rr = setCls(sandFlume(14, 0.6, dx, () => 0.10), 0);
+    const rdx = +(process.env.FLUME_ROUSE_DX || dx);      // a finer grid, for a convergence look
+    const rr = setCls(sandFlume(14, 0.6, rdx, () => 0.10), 0);
     await setup(rr, { type: 'river', h0: 0.40, q: 0.20, hout: 0.30, sediment: true, morfac: 1 });
-    const dtR = stepFor(dx, 1.5), i = Math.round(11 / dx); await M.debug.steps(Math.round(40 / dtR), dtR);
+    const dtR = stepFor(rdx, 1.5), i = Math.round(11 / rdx); await M.debug.steps(Math.round(40 / dtR), dtR);
     const Cm = new Float64Array(rr.nz); let usS = 0, hS = 0, n = 0;
     for (let t = 0; t < 10; t += 0.25) { await M.debug.steps(Math.round(0.25 / dtR), dtR); const cs = await M.debug.read('cs'), u = await M.debug.read('ust'), e = await M.debug.read('eta'); for (let k = 0; k < rr.nz; k++) Cm[k] += cs[3 * (i + rr.nx * k)]; usS += u[i]; hS += e[i]; n++; }
     const b = await readBed(), zb = b.zs[i], h = hS / n - zb, P = M.debug.grainProps(0.0002).ws / (0.41 * usS / n);
-    const rz = (k) => (k + 0.5) * dx - zb, kOf = (z) => Math.floor((zb + z) / dx), ka = kOf(0.15 * h), zA = rz(ka), rows = [];
+    const rz = (k) => (k + 0.5) * rdx - zb, kOf = (z) => Math.floor((zb + z) / rdx), ka = kOf(0.15 * h), zA = rz(ka), rows = [];
     let worst = 0;
     for (const fz of [0.3, 0.5, 0.7]) {
       const k = kOf(fz * h), zz = rz(k), rouse = Math.pow(((h - zz) / zz) * (zA / (h - zA)), P), model = Cm[k] / Cm[ka];
@@ -418,6 +424,31 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
       zs.length + ' particles, height spread ' + (spread * 1000).toFixed(1) + ' mm, speed ' + (v * 100).toFixed(1) + ' cm/s vs q/h ' + (U * 100).toFixed(1) + ' cm/s');
     const rerr = await M.debug.validateRender(400, 200); M.comb.on = false;
     check('the smoke comb filaments build and draw', !rerr, rerr);
+  }
+
+  // 29. log law (audit C1): a uniform river over a rough bed reaches Keulegan's U/u* and keeps it
+  //     along the flume, with Keulegan's energy slope
+  if (want('loglaw')) {
+    if (process.env.FLUME_KPAR) M.kpar = +process.env.FLUME_KPAR;
+    const ddx = 0.01, zb = 0.02, hd = 0.30, q = 0.10, ks = 0.001, L = 20;
+    const r = flume(L, 0.6, ddx, (x, z) => (z < zb ? 1 : 0)), nx = r.nx, nz = r.nz, kb = Math.round(zb / ddx);
+    await setup(r, { type: 'river', h0: zb + hd, q, hout: hd });
+    const dt = 0.4 * ddx / 1.0; await M.debug.steps(Math.round(100 / dt), dt);
+    const U = new Float64Array((nx + 1) * nz), E = new Float64Array(nx); let ns = 0;
+    for (let t = 0; t < 20; t += 0.5) { await M.debug.steps(Math.round(0.5 / dt), dt); const u = await M.debug.read('u'), e = await M.debug.read('eta'); for (let j = 0; j < U.length; j++) U[j] += u[j]; for (let i = 0; i < nx; i++) E[i] += e[i]; ns++; }
+    for (let j = 0; j < U.length; j++) U[j] /= ns; for (let i = 0; i < nx; i++) E[i] /= ns;
+    const keu = 2.44 * Math.log(11.04 * hd / ks), at = (x) => {
+      const i = Math.round(x / ddx), h = E[i] - zb, nk = Math.round(h / ddx) - 1, prof = [];
+      for (let k = kb; k < kb + nk; k++) prof.push(U[i + (nx + 1) * k]);
+      const Um = prof.reduce((a, b) => a + b, 0) / prof.length, ust = 0.41 * prof[0] / Math.max(Math.log(15 * ddx / ks), 2);
+      return { Uu: Um / ust, Um, h };
+    };
+    const a = at(10), b = at(15), Ef = (x) => { const v = at(x); return E[Math.round(x / ddx)] + v.Um * v.Um / (2 * g); };
+    // u* from the momentum balance, sqrt(g h S), with S the energy slope over 5-15 m
+    const slope = (Ef(5) - Ef(15)) / 10, slopeK = ((q / hd) / keu) ** 2 / (g * hd), ustB = Math.sqrt(g * a.h * Math.max(slope, 0)), UuB = a.Um / ustB;
+    check("log law: U/u* (u* from the momentum balance) within 10% of Keulegan, and the wall's U/u* the same at 10 and 15 m within 5% (no drift)",
+      Math.abs(UuB / keu - 1) < 0.10 && Math.abs(a.Uu / b.Uu - 1) < 0.05,
+      'U/u* ' + UuB.toFixed(1) + ' vs Keulegan ' + keu.toFixed(1) + ' (energy slope ' + (slope * 1e4).toFixed(2) + 'e-4 vs ' + (slopeK * 1e4).toFixed(2) + 'e-4); wall U/u* ' + a.Uu.toFixed(1) + ' at 10 m, ' + b.Uu.toFixed(1) + ' at 15 m' + (M.kpar != null ? ' (KPAR ' + M.kpar + ')' : ''));
   }
 
   // 26. spray: a blob under half full in the air falls as a body should (it used to hang, its faces set to 0)

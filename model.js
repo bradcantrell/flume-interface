@@ -17,6 +17,9 @@
   'use strict';
 
   const G = 9.81;
+  // depth-scale mixing in river flow (audit C1): K(z) = KPAR kappa u* z (1 - z/h), shielded where the flow
+  // resolves its own eddies; KPAR scales it (tuned against Keulegan's law)
+  const KPAR_DEFAULT = 1.0;
   const COMB = { S: 14, M: 600, P: 10, te: 1 / 60 };
   const WIRE = { W: 4, R: 16, K: 48 };                     // bubble wires: wires, timelines kept per wire, marks per timeline     // smoke comb: release points, ring length, pulse every P, release interval (s)
   const K_CG = 8;            // CG iterations per step (8 reaches the single-precision floor, see spike)
@@ -840,8 +843,22 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
       let dudz = (ucu - ucd)/(f32(ku - kd)*dx + 1e-9); let dwdx = (wcr - wcl)/(f32(iu - id)*dx + 1e-9);
       let S = sqrt(2.0*dudx*dudx + 2.0*dwdz*dwdz + (dudz + dwdx)*(dudz + dwdx));
       nt[c] = min(prm.cs*prm.cs*dx*dx*S, 0.2*dx*dx/prm.dt);`),
+    wallUst: K([['u', 'f'], ['f', 'f'], ['solid', 'u'], ['ks', 'f'], ['eta', 'f'], ['usw', 'f'], ['w', 'f']], `let i = c; if (i >= prm.nx) {return;}
+      let N = prm.nx; let W = prm.nx + 1u; let dx = prm.dx;
+      var kb = 0u; while (kb < prm.nz && solid[i + N*kb] != 0u) { kb++; }
+      var us = 0.0; let zb = f32(kb)*dx; let h = max(eta[i] - zb, dx);
+      if (kb > 0u && kb < prm.nz && f[i + N*kb] > 0.5 && prm.mode < 0.5) {
+        let kw = ks[i + N*(kb - 1u)];
+        if (kw > 0.0) { us = 0.41*abs(0.5*(u[i + W*kb] + u[i + 1u + W*kb]))/max(log(15.0*dx/kw), 2.0); }
+        // shield: where the flow resolves its own eddies (vertical motion well above u*), the modelled
+        // depth-scale mixing steps back
+        var wm = 0.0; for (var k = kb; k < prm.nz; k++) { if (f[i + N*k] > 0.5) { wm = max(wm, abs(0.5*(w[i + N*k] + w[i + N*(k + 1u)]))); } }
+        let r = wm/(3.0*us + 1e-3); us = us/(1.0 + r*r);
+      }
+      let old = usw[3u*i]; let tau = clamp(h/max(old, 1e-3), 0.2, 10.0);
+      usw[3u*i] = old + (us - old)*min(prm.dt/tau, 1.0); usw[3u*i + 1u] = zb; usw[3u*i + 2u] = h;`),
     // viscous + eddy diffusion of u (walls are handled by the wall-friction kernels, not here)
-    diffU: K([['u', 'f'], ['typ', 'u'], ['nt', 'f'], ['o', 'f']], `let W = prm.nx+1u; if (c >= W*prm.nz) {return;} let i = c % W; let k = c / W; let N = prm.nx;
+    diffU: K([['u', 'f'], ['typ', 'u'], ['nt', 'f'], ['o', 'f'], ['usw', 'f']], `let W = prm.nx+1u; if (c >= W*prm.nz) {return;} let i = c % W; let k = c / W; let N = prm.nx;
       if (i == 0u || i == prm.nx) { o[c] = u[c]; return; }
       let l = typ[i-1u+N*k]; let r = typ[i+N*k];
       if (l == 0u || r == 0u || (l != 1u && r != 1u)) { o[c] = u[c]; return; }
@@ -849,9 +866,10 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
       var lap = 0.0; let uc = u[c];
       if (i > 1u && typ[i-2u+N*k] != 0u) { lap += u[c-1u] - uc; }
       if (i < prm.nx-1u && typ[i+1u+N*k] != 0u) { lap += u[c+1u] - uc; }
-      if (k > 0u && typ[i-1u+N*(k-1u)] != 0u && typ[i+N*(k-1u)] != 0u) { lap += u[c-W] - uc; }
-      if (k < prm.nz-1u && typ[i-1u+N*(k+1u)] != 0u && typ[i+N*(k+1u)] != 0u) { lap += u[c+W] - uc; }
-      o[c] = uc + prm.dt*nu*lap/(prm.dx*prm.dx);`),
+      var ext = 0.0; let kcap = 0.2*prm.dx*prm.dx/prm.dt;
+      if (k > 0u && typ[i-1u+N*(k-1u)] != 0u && typ[i+N*(k-1u)] != 0u) { lap += u[c-W] - uc; ext += min(0.5*(kpar(i-1u, f32(k)*prm.dx) + kpar(i, f32(k)*prm.dx)), kcap)*(u[c-W] - uc); }
+      if (k < prm.nz-1u && typ[i-1u+N*(k+1u)] != 0u && typ[i+N*(k+1u)] != 0u) { lap += u[c+W] - uc; ext += min(0.5*(kpar(i-1u, f32(k+1u)*prm.dx) + kpar(i, f32(k+1u)*prm.dx)), kcap)*(u[c+W] - uc); }
+      o[c] = uc + prm.dt*(nu*lap + KPAR*ext)/(prm.dx*prm.dx);`, 'override KPAR: f32 = 1.0;\nfn kpar(i:u32, z:f32) -> f32 { let h = usw[3u*i + 2u]; let zz = z - usw[3u*i + 1u]; if (zz <= 0.0 || zz >= h) { return 0.0; } return 0.41*usw[3u*i]*zz*(1.0 - zz/h); }\n'),
     diffW: K([['w', 'f'], ['typ', 'u'], ['nt', 'f'], ['o', 'f']], `let N = prm.nx; if (c >= N*(prm.nz+1u)) {return;} let i = c % N; let k = c / N;
       if (k == 0u || k == prm.nz) { o[c] = w[c]; return; }
       let b = typ[i+N*(k-1u)]; let t = typ[i+N*k];
@@ -1291,7 +1309,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       f: buf(N), f0: buf(N), solid: buf(N), typ: buf(N),
       u: buf(NU), u2: buf(NU), uvA: buf(NU), uvB: buf(NU), w: buf(NW), w2: buf(NW), wvA: buf(NW), wvB: buf(NW),
       flx: buf(Math.max(NU, NW)), p: buf(N), r: buf(N), z: buf(N), s: buf(N), q: buf(N), tmp: buf(N), nt: buf(N), dgX: buf(2 * N), dgZ: buf(2 * N), ks: buf(N), BU: buf(NU), BW: buf(NW), uM: buf(NU), wM: buf(NW),
-      bed: buf(3 * nx), cell: buf(4 * N), colx: buf(6 * nx), qc: buf(3 * nx), qb: buf(3 * (nx + 1)), ust: buf(nx), ustK: buf(nx), pl: buf(5 * nx), pf: buf(N), po: buf(2 * nx), dye: buf(N), dye2: buf(N), P: buf(8 * (Math.max(3000, Math.min(20000, Math.round(N / 10))) + 16000)), PS: buf(8 * Math.max(20000, Math.min(150000, Math.round(N * 0.6)))), CB: buf(4 * COMB.S * COMB.M), WB: buf(4 * WIRE.W * WIRE.R * WIRE.K), cs: buf(3 * N), cs2: buf(3 * N),
+      bed: buf(3 * nx), cell: buf(4 * N), colx: buf(6 * nx), qc: buf(3 * nx), qb: buf(3 * (nx + 1)), ust: buf(nx), ustK: buf(nx), usw: buf(3 * nx), pl: buf(5 * nx), pf: buf(N), po: buf(2 * nx), dye: buf(N), dye2: buf(N), P: buf(8 * (Math.max(3000, Math.min(20000, Math.round(N / 10))) + 16000)), PS: buf(8 * Math.max(20000, Math.min(150000, Math.round(N * 0.6)))), CB: buf(4 * COMB.S * COMB.M), WB: buf(4 * WIRE.W * WIRE.R * WIRE.K), cs: buf(3 * N), cs2: buf(3 * N),
       part: buf(Math.ceil(N / 256) + 1), scal: buf(8), tb: buf(4), eta: buf(nx), egl: buf(3 * nx),
     };
     const P0 = ubuf();
@@ -1367,7 +1385,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       colQ: D('colQ', P0, [B.u, B.f, B.solid, B.eta, B.egl], nx),
       speed: D('speed', P0, [B.u, B.w, B.typ, B.tmp], N),
       nut: D('nut', P0, [B.u, B.w, B.typ, B.nt], N),
-      diffU: D('diffU', P0, [B.u, B.typ, B.nt, B.u2], NU), diffW: D('diffW', P0, [B.w, B.typ, B.nt, B.w2], NW),
+      wallUst: D('wallUst', P0, [B.u, B.f, B.solid, B.ks, B.eta, B.usw, B.w], nx), diffU: D('diffU', P0, [B.u, B.typ, B.nt, B.u2, B.usw], NU, { KPAR: M.kpar != null ? M.kpar : KPAR_DEFAULT }), diffW: D('diffW', P0, [B.w, B.typ, B.nt, B.w2], NW),
       dragU: D('dragU', P0, [B.u, B.solid, B.dgX, B.ks, B.BU, B.pf], NU), dragW: D('dragW', P0, [B.w, B.solid, B.dgZ, B.ks, B.BW], NW),
       redVol: D('red', P0, [B.f, B.part], N, { OP: 0 }, 256), finVol: D('fin', P0, [B.part, B.scal], 256, { SLOT: 6, OP: 0 }, 256),
       redMax: D('red', P0, [B.tmp, B.part], N, { OP: 1 }, 256), finMax: D('fin', P0, [B.part, B.scal], 256, { SLOT: 7, OP: 1 }, 256),
@@ -1542,7 +1560,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       enc.copyBufferToBuffer(B.uM, 0, B.u2, 0, M.S.NU * 4); enc.copyBufferToBuffer(B.wM, 0, B.w2, 0, M.S.NW * 4);
     }
     enc.copyBufferToBuffer(B.u2, 0, B.u, 0, M.S.NU * 4); enc.copyBufferToBuffer(B.w2, 0, B.w, 0, M.S.NW * 4);
-    pass = enc.beginComputePass(); run(pass, d.spongeU); run(pass, d.spongeW); run(pass, d.bcU); run(pass, d.bcW); run(pass, d.nut); run(pass, d.diffU); run(pass, d.diffW); pass.end();
+    pass = enc.beginComputePass(); run(pass, d.spongeU); run(pass, d.spongeW); run(pass, d.bcU); run(pass, d.bcW); run(pass, d.wallUst); run(pass, d.nut); run(pass, d.diffU); run(pass, d.diffW); pass.end();
     enc.copyBufferToBuffer(B.u2, 0, B.u, 0, M.S.NU * 4); enc.copyBufferToBuffer(B.w2, 0, B.w, 0, M.S.NW * 4);
     pass = enc.beginComputePass(); if (M.hasPlants) run(pass, d.plantBend); run(pass, d.dragU); run(pass, d.dragW); run(pass, d.bcU); run(pass, d.bcW); run(pass, d.classify); pass.end();
     encodePressure(enc);
