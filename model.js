@@ -1047,7 +1047,7 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
       if (di < 0 || di >= i32(prm.nx)) {   // the paddle's face and the outlet: the end cell's level against the opening
         let ec = u32(clamp(di, 0, i32(prm.nx) - 1)) + prm.nx*u32(k);
         fl[c] = sign(vel)*s*clamp(select(lam[ec], f[ec], th[ec] >= 1.0) - zU[c], 0.0, AU[c]); return; }
-      let dc = u32(di) + prm.nx*u32(k); let rc = u32(select(i - 1, i, vel > 0.0)) + prm.nx*u32(k);
+      let dc = u32(di) + prm.nx*u32(k); let ri = select(i - 1, i, vel > 0.0);      // the receiver; outside the flume at an end face
       var v = flux1(di, k, vel, s, 0u);
       let a = AU[c]; let td = th[dc];
       if (a < 1.0 || td < 1.0) {
@@ -1055,7 +1055,7 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
         let hw = select(v/s, lam[dc], td < 1.0);
         v = min(s*clamp(hw - zU[c], 0.0, a), td*f[dc]);
       }
-      let tr = th[rc]; if (tr < 1.0 && f[rc] <= 0.5) { v = min(v, tr*(1.0 - f[rc])); }
+      if (ri >= 0 && ri < i32(prm.nx)) { let rc = u32(ri) + prm.nx*u32(k); let tr = th[rc]; if (tr < 1.0 && f[rc] <= 0.5) { v = min(v, tr*(1.0 - f[rc])); } }
       fl[c] = sign(vel)*v;`, PLIC),
     fluxZ: K([['f', 'f'], ['w', 'f'], ['fl', 'f'], ['AW', 'f'], ['th', 'f']], `let N = prm.nx; if (c >= N*(prm.nz+1u)) {return;} let i = i32(c % N); let k = i32(c / N);
       let vel = w[c]; if (vel == 0.0) { fl[c] = 0.0; return; } let s = abs(vel)*prm.dt/prm.dx;
