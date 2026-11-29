@@ -22,6 +22,8 @@
   const KPAR_DEFAULT = 1.0;
   // momentum near the surface (audit I1): flux form all the way to the surface, less u div(u), instead of
   // the semi-Lagrangian band where any air is in the stencil; M.fluxSurf / M.divc switch it for tests
+  // velocity just above the surface: continue the profile linearly from the two faces below (M.exlin 0: the average)
+  const EXCU = () => ({ EXLINU: M.exlinU != null ? M.exlinU : 0 }), EXCW = () => ({ EXLINW: M.exlinW != null ? M.exlinW : 1 });
   const ADVC = () => ({ FLUXSURF: M.fluxSurf != null ? M.fluxSurf : 1, DIVC: M.divc != null ? M.divc : 1 });
   const COMB = { S: 14, M: 600, P: 10, te: 1 / 60 };
   const WIRE = { W: 4, R: 16, K: 48 };                     // bubble wires: wires, timelines kept per wire, marks per timeline     // smoke comb: release points, ring length, pulse every P, release interval (s)
@@ -176,22 +178,27 @@ fn nbr(c:u32, i:u32, k:u32, x: ptr<function, f32>) -> f32 {
       wv[c] = select(0u, 1u, b == 1u || t == 1u);`),
     extrapU: K([['a', 'f'], ['av', 'u'], ['o', 'f'], ['ov', 'u'], ['f', 'f']], `let W = prm.nx+1u; if (c >= W*prm.nz) {return;} let i = c % W; let k = c / W;
       var wetAdj = false; if (i > 0u && f[i-1u+prm.nx*k] > 1e-4) { wetAdj = true; } if (i < prm.nx && f[i+prm.nx*k] > 1e-4) { wetAdj = true; }
-      if (av[c] == 1u) { o[c] = a[c]; ov[c] = 1u; return; }
+      if (av[c] >= 1u) { o[c] = a[c]; ov[c] = av[c]; return; }
       var s = 0.0; var n = 0.0;
-      if (i > 0u && av[c-1u] == 1u) { s += a[c-1u]; n += 1.0; }
-      if (i < prm.nx && av[c+1u] == 1u) { s += a[c+1u]; n += 1.0; }
-      if (k > 0u && av[c-W] == 1u) { s += a[c-W]; n += 1.0; }
-      if (k < prm.nz-1u && av[c+W] == 1u) { s += a[c+W]; n += 1.0; }
-      if (n > 0.0) { o[c] = s/n; ov[c] = 1u; } else { o[c] = select(0.0, a[c], wetAdj); ov[c] = 0u; }`),
+      if (i > 0u && av[c-1u] >= 1u) { s += a[c-1u]; n += 1.0; }
+      if (i < prm.nx && av[c+1u] >= 1u) { s += a[c+1u]; n += 1.0; }
+      if (k > 0u && av[c-W] >= 1u) { s += a[c-W]; n += 1.0; }
+      if (k < prm.nz-1u && av[c+W] >= 1u) { s += a[c+W]; n += 1.0; }
+      // above the surface (first layer only: faces extrapolated in an earlier pass are marked 2), continue the
+      // profile from the two water faces below, its step capped at half the face below (wave orbital velocity grows to
+      // the surface, so a plain average under-carries a crest: audit C2); else the average
+      if (EXLINU > 0.5 && k >= 2u && av[c-W] == 1u && av[c-2u*W] == 1u) { let a1 = a[c-W]; let st = clamp(a1 - a[c-2u*W], -0.5*abs(a1), 0.5*abs(a1)); o[c] = a1 + st; ov[c] = 2u; return; }
+      if (n > 0.0) { o[c] = s/n; ov[c] = 2u; } else { o[c] = select(0.0, a[c], wetAdj); ov[c] = 0u; }`, 'override EXLINU: f32 = 1.0;\n'),
     extrapW: K([['a', 'f'], ['av', 'u'], ['o', 'f'], ['ov', 'u'], ['f', 'f']], `let N = prm.nx; if (c >= N*(prm.nz+1u)) {return;} let i = c % N; let k = c / N;
       var wetAdj = false; if (k > 0u && f[i+N*(k-1u)] > 1e-4) { wetAdj = true; } if (k < prm.nz && f[i+N*k] > 1e-4) { wetAdj = true; }
-      if (av[c] == 1u) { o[c] = a[c]; ov[c] = 1u; return; }
+      if (av[c] >= 1u) { o[c] = a[c]; ov[c] = av[c]; return; }
       var s = 0.0; var n = 0.0;
-      if (i > 0u && av[c-1u] == 1u) { s += a[c-1u]; n += 1.0; }
-      if (i < N-1u && av[c+1u] == 1u) { s += a[c+1u]; n += 1.0; }
-      if (k > 0u && av[c-N] == 1u) { s += a[c-N]; n += 1.0; }
-      if (k < prm.nz && av[c+N] == 1u) { s += a[c+N]; n += 1.0; }
-      if (n > 0.0) { o[c] = s/n; ov[c] = 1u; } else { o[c] = select(0.0, a[c], wetAdj); ov[c] = 0u; }`),
+      if (i > 0u && av[c-1u] >= 1u) { s += a[c-1u]; n += 1.0; }
+      if (i < N-1u && av[c+1u] >= 1u) { s += a[c+1u]; n += 1.0; }
+      if (k > 0u && av[c-N] >= 1u) { s += a[c-N]; n += 1.0; }
+      if (k < prm.nz && av[c+N] >= 1u) { s += a[c+N]; n += 1.0; }
+      if (EXLINW > 0.5 && k >= 2u && av[c-N] == 1u && av[c-2u*N] == 1u) { let a1 = a[c-N]; let st = clamp(a1 - a[c-2u*N], -0.5*abs(a1), 0.5*abs(a1)); o[c] = a1 + st; ov[c] = 2u; return; }
+      if (n > 0.0) { o[c] = s/n; ov[c] = 2u; } else { o[c] = select(0.0, a[c], wetAdj); ov[c] = 0u; }`, 'override EXLINW: f32 = 1.0;\n'),
     advectU: K([['u', 'f'], ['w', 'f'], ['o', 'f']], `let W = prm.nx+1u; let N = prm.nx; if (c >= W*prm.nz) {return;} let i = c % W; let k = c / W;
       if (i == 0u || i == prm.nx) { o[c] = u[c]; return; }
       let x = f32(i)*prm.dx; let z = (f32(k)+0.5)*prm.dx; let dt = prm.dt;
@@ -1398,8 +1405,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     const d = {
       classify: D('classify', P0, [B.f, B.solid, B.typ], N), clearSolid: D('clearSolid', P0, [B.f, B.solid], N),
       validU: D('validU', P0, [B.typ, B.uvA], NU), validW: D('validW', P0, [B.typ, B.wvA], NW),
-      exUab: D('extrapU', P0, [B.u, B.uvA, B.u2, B.uvB, B.f], NU), exUba: D('extrapU', P0, [B.u2, B.uvB, B.u, B.uvA, B.f], NU),
-      exWab: D('extrapW', P0, [B.w, B.wvA, B.w2, B.wvB, B.f], NW), exWba: D('extrapW', P0, [B.w2, B.wvB, B.w, B.wvA, B.f], NW),
+      exUab: D('extrapU', P0, [B.u, B.uvA, B.u2, B.uvB, B.f], NU, EXCU()), exUba: D('extrapU', P0, [B.u2, B.uvB, B.u, B.uvA, B.f], NU, EXCU()),
+      exWab: D('extrapW', P0, [B.w, B.wvA, B.w2, B.wvB, B.f], NW, EXCW()), exWba: D('extrapW', P0, [B.w2, B.wvB, B.w, B.wvA, B.f], NW, EXCW()),
       advU: D('advectU', P0, [B.u, B.w, B.u2], NU), advW: D('advectW', P0, [B.u, B.w, B.w2], NW),
       advFU: D('advFU', P0, [B.u, B.w, B.u2, B.typ], NU, ADVC()), advFW: D('advFW', P0, [B.u, B.w, B.w2, B.typ], NW, ADVC()),
       sedShear: D('sedShear', P0, [B.u, B.f, B.solid, B.bed, B.cell, B.qc, B.ust, SPU], nx),
@@ -2049,7 +2056,12 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       ['water volume', (M.vol0 > 0 ? (100 * M.vol / M.vol0).toFixed(1) : '100') + ' % of start'],
     ];
     if (M.p.sediment) out.push(['bed', 'time ' + (M.t * (M.p.morfac || 10)).toFixed(0) + ' s, change ' + (M.bedRange[0] * 100).toFixed(1) + ' / +' + (M.bedRange[1] * 100).toFixed(1) + ' cm']);
-    if (M.p.type === 'wave' && M.wave.L) out.push(['wavelength', M.wave.L.toFixed(2) + ' m (stroke ' + (M.wave.S * 100).toFixed(1) + ' cm)']);
+    if (M.p.type === 'wave' && M.wave.L) {
+      // cells across a wavelength: under about 50 a wave of ordinary height loses some height along the
+      // flume (8% over 11 m at 49 cells, audit C2); a finer resolution helps
+      const cells = Math.round(M.wave.L / g.dx);
+      out.push(['wavelength', M.wave.L.toFixed(2) + ' m, ' + cells + ' cells (stroke ' + (M.wave.S * 100).toFixed(1) + ' cm)' + (cells < 50 ? ' · short for the grid: use a finer resolution' : '')]);
+    }
     return out;
   };
 

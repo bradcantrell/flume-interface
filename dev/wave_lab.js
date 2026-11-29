@@ -37,12 +37,12 @@ async function measure(M, o) {
   const nx = Math.round(L / dx), nz = Math.round(Hd / dx), N = nx * nz;
   const r = { nx, nz, dx, mat: new Uint8Array(N), p1: new Float32Array(N), p2: new Float32Array(N), p3: new Float32Array(N), cls: new Uint8Array(N) };
   if (paint) for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) { const m = paint((i + .5) * dx, (k + .5) * dx); if (m) r.mat[i + nx * k] = m; }
-  M.setScale('lab'); Object.assign(M.p, { sediment: false, type: 'wave', h0: h, H, T }); M.setGrid({ nx, nz, dx }, r); M.reset();
+  M.setScale('lab'); Object.assign(M.p, { sediment: false, type: 'wave', h0: h, H, T }); if (process.env.WAVE_ABSORB === '0') M.p.absorb = false; M.setGrid({ nx, nz, dx }, r); M.reset();
   const wl = M.debug.pistonStroke(H, T, h), k = 2 * Math.PI / wl.L, om = 2 * Math.PI / T;
   const sx0 = M.P.sx0;
   // gauges: a pair one quarter wavelength apart for the phase speed, three for the reflection split
   const gx = o.gauges || [3, 3 + wl.L / 4, sx0 - 0.9 * wl.L, sx0 - 0.9 * wl.L + 0.22 * wl.L, sx0 - 0.9 * wl.L + 0.5 * wl.L, 0.3];
-  const dt = 0.4 * dx / 1.0, settle = o.settle || (sx0 / (wl.L / T) * 2 + 6 * T), rec = o.record || 6 * T;
+  const dt = (o.dtf || +process.env.WAVE_DTF || 0.4) * dx / 1.0, settle = o.settle || (sx0 / (wl.L / T) * 2 + 6 * T), rec = o.record || 6 * T;
   await M.debug.steps(Math.round(settle / dt), dt);
   const every = Math.max(1, Math.round(T / 32 / dt)), ts = [], ys = gx.map(() => []);
   for (let t = 0; t < rec; t += every * dt) {
@@ -60,7 +60,7 @@ async function measure(M, o) {
 }
 // incident height at three nearby gauges from the series already recorded (re-run the record)
 async function measureNear(M, xs, m0, wl) {
-  const om = 2 * Math.PI / m0.T, k = 2 * Math.PI / wl.L, dx = M.grid.dx, dt = 0.4 * dx / 1.0;
+  const om = 2 * Math.PI / m0.T, k = 2 * Math.PI / wl.L, dx = M.grid.dx, dt = (+process.env.WAVE_DTF || 0.4) * dx / 1.0;
   const every = Math.max(1, Math.round(m0.T / 32 / dt)), ts = [], ys = xs.map(() => []);
   for (let t = 0; t < 6 * m0.T; t += every * dt) {
     await M.debug.steps(every, dt); ts.push(M.t);
@@ -116,12 +116,13 @@ if (require.main === module) (async () => {
     // incident height near the paddle and near the far end, for variants of the model
     const T = +(process.argv[3] || 1.6), dx = +(process.argv[4] || 0.02);
     for (const v of (process.argv[5] || 'base,nofriction').split(',')) {
-      M.wallFriction = v !== 'nofriction'; M.turbulence = v !== 'noturb'; M.maccormack = v !== 'nomac';
-      const wl = M.debug.pistonStroke(0.04, T, 0.4);
+      M.wallFriction = v !== 'nofriction'; M.turbulence = v !== 'noturb'; M.maccormack = v !== 'nomac'; M.advection = v === 'sl' ? 'sl' : undefined; M.kcg = v === 'kcg16' ? 16 : 0;
+      const HH = +(process.env.WAVE_H || 0.04);
+      const wl = M.debug.pistonStroke(HH, T, 0.4);
       const near = [3, 3 + 0.22 * wl.L, 3 + 0.5 * wl.L];
-      const m = await measure(M, { T, dx, gauges: [3, 3 + wl.L / 4, 14, 14 + 0.22 * wl.L, 14 + 0.5 * wl.L, 0.3] });
+      const m = await measure(M, { T, dx, H: HH, gauges: [3, 3 + wl.L / 4, 14, 14 + 0.22 * wl.L, 14 + 0.5 * wl.L, 0.3] });
       const Zn = await measureNear(M, near, m, wl);
-      console.log(`T ${T} dx ${dx} ${v}: H near (3 m) ${(Zn * 100).toFixed(2)} cm, H far (14 m) ${(m.Hin * 100).toFixed(2)} cm, loss ${(100 * (1 - m.Hin / Zn)).toFixed(1)}% over 11 m`);
+      console.log(`T ${T} dx ${dx} H ${HH} ${v}: H near (3 m) ${(Zn * 100).toFixed(2)} cm, H far (14 m) ${(m.Hin * 100).toFixed(2)} cm, loss ${(100 * (1 - m.Hin / Zn)).toFixed(1)}% over 11 m`);
     }
     process.exit(0);
   }

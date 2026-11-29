@@ -32,6 +32,7 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     return r;
   }
   async function setup(r, params) {
+    if (process.env.FLUME_EXLINU) M.exlinU = +process.env.FLUME_EXLINU; if (process.env.FLUME_EXLINW) M.exlinW = +process.env.FLUME_EXLINW;
     M.device.pushErrorScope('validation');
     M.setScale('lab'); Object.assign(M.p, { sediment: false }, params);   // the moving bed is off unless a check turns it on
     M.setGrid({ nx: r.nx, nz: r.nz, dx: r.dx }, r); M.reset();
@@ -230,6 +231,22 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     const m = await WL.measure(M, { T: 1.6, H: 0.01, gauges });
     const Lf = WL.wavelengthFit(m), err = Lf / m.Ltheory - 1;
     check('small waves follow linear dispersion (wavelength within 1%)', isFinite(Lf) && Math.abs(err) < 0.01, Lf.toFixed(3) + ' m, theory ' + m.Ltheory.toFixed(3) + ' m (' + (100 * err).toFixed(2) + '%)');
+  }
+  // 9b. waves of ordinary height (4 cm) keep their height along the flume and their length (audit C2):
+  //     loss under 5% from 3 to 14 m at 1.0 and 1.6 s on 2 cm cells (73 and 142 cells a wavelength),
+  //     wavelength within 2% at 1.6 s
+  if (want('decay')) {
+    const rows = []; let ok = true;
+    for (const T of [1.0, 1.6]) {
+      const wl = M.debug.pistonStroke(0.04, T, 0.4), near = [3, 3 + 0.22 * wl.L, 3 + 0.5 * wl.L];
+      const m = await WL.measure(M, { T, dx: 0.02, H: 0.04, gauges: [3, 3 + wl.L / 4, 14, 14 + 0.22 * wl.L, 14 + 0.5 * wl.L, 0.3] });
+      const Zn = await WL.measureNear(M, near, m, wl), loss = 1 - m.Hin / Zn;
+      ok = ok && isFinite(loss) && loss < 0.05; rows.push(T + ' s: ' + (Zn * 100).toFixed(2) + ' -> ' + (m.Hin * 100).toFixed(2) + ' cm (' + (100 * loss).toFixed(1) + '%)');
+    }
+    const gauges = []; for (let x = 3; x <= 12.01; x += 0.25) gauges.push(x);
+    const m2 = await WL.measure(M, { T: 1.6, H: 0.04, gauges }), Lf = WL.wavelengthFit(m2), err = Lf / m2.Ltheory - 1;
+    check('4 cm waves keep their height (loss under 5% over 11 m at 1.0 and 1.6 s) and their length (within 2% at 1.6 s)', ok && isFinite(Lf) && Math.abs(err) < 0.02,
+      rows.join(', ') + '; wavelength at 1.6 s ' + Lf.toFixed(3) + ' m vs ' + m2.Ltheory.toFixed(3) + ' (' + (100 * err).toFixed(1) + '%)');
   }
   // 10. the absorbing far end reflects little (incident/reflected split, three gauges)
   if (want('reflection')) {
