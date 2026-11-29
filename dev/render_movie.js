@@ -1,6 +1,6 @@
 // Render a scene on the GPU (Dawn) to PNG frames and an MP4, for reviewing the look on real hardware.
-//   node dev/render_movie.js <scene: jump|block|waves|beach|hump> <out dir> [seconds] [fps]
-//   env: WARM (s of spin-up, default 4), STREAK=<exposure s> (long exposure on), COMB=1|<x m> (smoke comb on, at x), SWITCH=<s> (change to the scene's second design at s: ghosts), WIRES=x1,x2 (bubble wires), LIGHT, GAIN (its tuning), PARTS=tracers|foam|none (draw one kind only, for tuning), FRAMES=a,b (stills only), CUT=0 (whole cells instead of cut cells)
+//   node dev/render_movie.js <scene: jump|block|waves|beach|sandbeach|hump> <out dir> [seconds] [fps]
+//   env: WARM (s of spin-up, default 4), STREAK=<exposure s> (long exposure on), COMB=1|<x m> (smoke comb on, at x), SWITCH=<s> (change to the scene's second design at s: ghosts), WIRES=x1,x2 (bubble wires), LIGHT, GAIN (its tuning), PARTS=tracers|foam|none (draw one kind only, for tuning), FRAMES=a,b (stills only), CUT=0 (whole cells instead of cut cells), SED=1|<bed speed-up> (the moving bed on)
 // Water and particles come from model.js's renderer (offscreen); solids and sediment are drawn on the
 // CPU the way the page draws them (black background, sand, grey solids), then ffmpeg makes the MP4.
 'use strict';
@@ -30,6 +30,9 @@ const SCENES = {
   // waves running up a plain 1:8 beach (a solid slope): the swash tongue on the slope
   beach: { L: 10, H: 0.7, dx: 0.01, p: { type: 'wave', h0: 0.30, H: 0.07, T: 1.8, farEnd: 'wall', absorb: true, sediment: false },
     paint: (x, z) => (z < Math.max(0.02, 0.02 + (x - 5.5) / 8) ? 1 : 0), view: { x0: 5.0, z0: 0.0, L: 4.0, ve: 2, H: 440 } },
+  // the same beach as a bed of coarse sand (with SED=<bed speed-up>: the waves reshape it)
+  sandbeach: { L: 10, H: 0.7, dx: 0.01, cls: 1, p: { type: 'wave', h0: 0.30, H: 0.07, T: 1.8, farEnd: 'wall', absorb: true, sediment: false },
+    paint: (x, z) => (z < 0.02 ? 1 : z < 0.02 + Math.max(0.03, (x - 5.5) / 8) ? 4 : 0), view: { x0: 5.0, z0: 0.0, L: 4.0, ve: 2, H: 440 } },
   // the check's smooth hump: a river over a cosine hump 0.1 m high
   hump: { L: 10, H: 0.6, dx: 0.01, p: { type: 'river', h0: 0.32, q: 0.12, hout: 0.30, sediment: false },
     paint: (x, z) => (z < 0.02 + (Math.abs(x - 4) < 1 ? 0.05 * (1 + Math.cos(Math.PI * (x - 4))) : 0) ? 1 : 0), view: { x0: 2.4, z0: -0.01, L: 3.6, ve: 2, H: 420 } },
@@ -50,11 +53,13 @@ const SCENES = {
   const cover = (paint, rr) => { for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) {
     const m = paint((i + 0.5) * dx, (k + 0.5) * dx); let n = 0;
     for (let a = 0; a < 8; a++) for (let b = 0; b < 8; b++) { const pm = paint((i + (a + 0.5) / 8) * dx, (k + (b + 0.5) / 8) * dx); if (pm === 1 || pm === 4) n++; }
-    if (m) rr.mat[i + nx * k] = m; rr.frac[i + nx * k] = n / 64;
+    if (m) { rr.mat[i + nx * k] = m; if (m === 4 && S.cls != null) rr.cls[i + nx * k] = S.cls; } rr.frac[i + nx * k] = n / 64;
   } };
   cover(S.paint, r);
   if (process.env.CUT === '0') M.cutCells = false;
-  M.setScale('lab'); Object.assign(M.p, S.p); M.setGrid({ nx, nz, dx }, r); M.reset();
+  M.setScale('lab'); Object.assign(M.p, S.p);
+  if (process.env.SED) { M.p.sediment = process.env.SED !== '0'; if (+process.env.SED > 1) M.p.morfac = +process.env.SED; }   // the moving bed on (SED=1), or on with this bed speed-up
+  M.setGrid({ nx, nz, dx }, r); M.reset();
   const W = 1600, H = +(process.env.H || S.view.H || 480), v = S.view, sc = W / v.L, view = { x0: v.x0, z0: v.z0, s: sc, ve: v.ve, cw: W, ch: H, dpr: 1 };
   // the section cut, as the page draws it: nothing inside solids and sediment (black), a pink line on
   // their edge; a ghost (an earlier design's cut, after SWITCH) as a fainter dashed pink line
@@ -101,6 +106,13 @@ const SCENES = {
     if (skip && !M.streak) { frame++; continue; }
     if (process.env.SECTION) { M.wantSection = true; await M.debug.readColumns(); fs.writeFileSync(path.join(out, 's' + String(frame).padStart(5, '0') + '.json'), JSON.stringify(Object.assign({ ghost: ghostWater, crests: S.view.crests || [] }, M.sectionLines()))); }
     M.render(Object.assign({}, view, { target: tex, _rb: true }));
+    // a moving bed is drawn where it is now: under each column's bed height (between column centres: a line)
+    if (!skip && M.p.sediment) {
+      const b = await M.debug.read('bed'), zAt = (x) => { const g = x / dx - 0.5, i0 = Math.min(Math.max(Math.floor(g), 0), nx - 1), i1 = Math.min(i0 + 1, nx - 1), a = Math.min(Math.max(g - i0, 0), 1), z0 = b[3 * i0], z1 = b[3 * i1]; return z0 < 0 || z1 < 0 ? -1 : z0 + a * (z1 - z0); };
+      const m = new Uint8Array(W * H);
+      for (let px = 0; px < W; px++) { const x = v.x0 + (px + 0.5) / sc, zb = zAt(x); for (let py = 0; py < H; py++) { const z = v.z0 + (H - py - 0.5) / (sc * v.ve); m[px + W * py] = (S.paint(x, z) === 1 || (zb >= 0 && z < zb)) ? 1 : 0; } }
+      inS = m; drawMat();
+    }
     if (skip) { await M.device.queue.onSubmittedWorkDone(); frame++; continue; }
     const e = M.device.createCommandEncoder(); e.copyTextureToBuffer({ texture: tex }, { buffer: rb, bytesPerRow: bpr }, [W, H]); M.device.queue.submit([e.finish()]);
     await rb.mapAsync(GPUMapMode.READ); const src = new Uint8Array(rb.getMappedRange());

@@ -356,7 +356,8 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     const N = rr.nx * rr.nz, f0 = await M.debug.read('f'), cs = new Float32Array(3 * N), C0 = 0.001;
     for (let c = 0; c < N; c++) if (f0[c] > 0.999 && rr.mat[c] === 0) cs[3 * c] = C0;
     M.debug.write('cs', cs);
-    const mass = async () => { const c2 = await M.debug.read('cs'); let m = 0; for (let c = 0; c < N; c++) m += c2[3 * c]; return m; };
+    // (the concentration is per open volume: a cell the bed cuts holds its open share)
+    const mass = async () => { const c2 = await M.debug.read('cs'), th = await M.debug.read('th'); let m = 0; for (let c = 0; c < N; c++) m += c2[3 * c] * th[c]; return m; };
     // the depth of the sand column: the filled cells in the middle column
     let nFull = 0; const im = Math.round(rr.nx / 2); for (let k = 0; k < rr.nz; k++) if (cs[3 * (im + rr.nx * k)] > 0) nFull++;
     const m0 = await mass(), ws = M.debug.grainProps(0.0002).ws, h = nFull * dx, tHalf = h / (2 * ws), dtS = 0.004;
@@ -406,7 +407,7 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
   if (want('susmass')) {
     const rr = setCls(sandFlume(12, 0.8, dx, (x) => 0.08 + 0.025 * x), 0);
     await setup(rr, { type: 'wave', h0: 0.42, H: 0.12, T: 2.0, farEnd: 'wall', absorb: true, sediment: true, morfac: 1 });
-    const N = rr.nx * rr.nz, total = async () => { const b = await readBed(), c2 = await M.debug.read('cs'); let m = 0; for (let c = 0; c < N; c++) m += c2[3 * c] + c2[3 * c + 1] + c2[3 * c + 2]; return { bed: bedVolume(b) * dx * 0.6, sus: m * dx * dx }; };
+    const N = rr.nx * rr.nz, total = async () => { const b = await readBed(), c2 = await M.debug.read('cs'), th = await M.debug.read('th'); let m = 0; for (let c = 0; c < N; c++) m += (c2[3 * c] + c2[3 * c + 1] + c2[3 * c + 2]) * th[c]; return { bed: bedVolume(b) * dx * 0.6, sus: m * dx * dx }; };
     const t0 = await total(); await M.debug.steps(Math.round(30 / stepFor(dx, 1.0)), stepFor(dx, 1.0)); const t1 = await total();
     const tot0 = t0.bed + t0.sus, tot1 = t1.bed + t1.sus;
     check('bed plus suspended sediment is conserved in a closed wave flume (within 0.1%)', t1.sus > 0 && Math.abs(tot1 - tot0) / tot0 < 0.001, 'suspended ' + (t1.sus * 1e6).toFixed(1) + ' cm2, total change ' + (100 * (tot1 - tot0) / tot0).toFixed(4) + '%');
@@ -771,6 +772,40 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     }
     const worst = Math.max(...rel.map(v => Math.abs(v - 1)));
     check("a bed rubs alike wherever it crosses its cells (energy slope within 12% of Keulegan's on a cell boundary and at a quarter, a half and three quarters of a cell)", worst < 0.12, rows.join('; '));
+  }
+
+  // 37. the moving bed is cut cells too: the same smooth hump as a bed of gravel with the moving bed on
+  //     (held still by a bed speed-up of next to nothing) keeps its energy line as level as the solid
+  //     one, because the cells follow the bed's height and not whole steps of it
+  if (want('bedhump')) {
+    const hdx = 0.01, zb = 0.02, hd = 0.30, q = 0.12, bed = (x) => zb + (Math.abs(x - 4) < 1 ? 0.05 * (1 + Math.cos(Math.PI * (x - 4))) : 0);
+    const r = setCls(slopeFlume(10, 0.6, hdx, bed, 4), 2);
+    M.wallFriction = false;
+    await setup(r, { type: 'river', h0: zb + hd, q, hout: hd, sediment: true, morfac: 1e-6 });
+    const dt = stepFor(hdx, 1.2); await M.debug.steps(Math.round(60 / dt), dt);
+    const nx = r.nx, Q = new Float64Array(nx), Hh = new Float64Array(nx), Et = new Float64Array(nx); let n = 0;
+    for (let t = 0; t < 15; t += 0.5) { await M.debug.steps(Math.round(0.5 / dt), dt); const a = await M.debug.columns(); for (let i = 0; i < nx; i++) { Q[i] += a[3 * i]; Hh[i] += a[3 * i + 1]; Et[i] += a[3 * i + 2]; } n++; }
+    const E = (x) => { const i = Math.round(x / hdx); return Et[i] / n + (Q[i] / Hh[i]) ** 2 / (2 * g); }, loss = E(2) - E(7);
+    const b1 = await readBed(); let moved = 0; for (let i = 0; i < nx; i++) moved = Math.max(moved, Math.abs(b1.zs[i] - M.bed0.zs[i]));
+    M.wallFriction = true;
+    check('a smooth hump of sediment (moving bed on, held still) keeps its energy line level (loss from 2 to 7 m under 1 mm at 1 cm cells)', isFinite(loss) && Math.abs(loss) < 0.001 && moved < 1e-5,
+      (loss * 1000).toFixed(2) + ' mm (2 to crest ' + ((E(2) - E(4)) * 1000).toFixed(2) + ', crest to 7 m ' + ((E(4) - E(7)) * 1000).toFixed(2) + '), bed moved ' + (moved * 1000).toFixed(4) + ' mm');
+  }
+
+  // 38. water and a moving cut bed: a block of water let go over a slope of coarse sand (bedload only)
+  //     moves the sand through its cells; each column's water is kept while its bed moves (the surface
+  //     rises and falls with the bed), so the water and the bed each keep their volume
+  if (want('bedwater')) {
+    const bdx = 0.02, bed = (x) => 0.07 + Math.max(0, (x - 2) / 10), r = setCls(slopeFlume(6, 0.6, bdx, (x) => Math.max(bed(x), 0.021), 4), 1), nx = r.nx, nz = r.nz;
+    for (let c = 0; c < nx * nz; c++) if (Math.floor(c / nx) === 0) { r.mat[c] = 1; }       // a fixed floor under the sand
+    await setup(r, { type: 'wave', h0: 0.30, H: 0, T: 2, farEnd: 'wall', absorb: false, sediment: true, morfac: +(process.env.FLUME_MORFAC || 30) });
+    const f = await M.debug.read('f'), f2 = new Float32Array(f); for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) { const x = (i + 0.5) * bdx, z = (k + 0.5) * bdx; if (x < 1.2 && z > 0.08 && z < 0.5) f2[i + nx * k] = 1; }
+    M.debug.write('f', f2);
+    const tot = async () => { const b = await readBed(); return { w: await volumeCut(r), b: bedVolume(b) * bdx, zs: b.zs }; };
+    const a = await tot(), dts = stepFor(bdx, 8); await M.debug.steps(Math.round(12 / dts), dts); const b = await tot();
+    let moved = 0; for (let i = 0; i < nx; i++) moved = Math.max(moved, Math.abs(b.zs[i] - a.zs[i]));
+    check('water over a moving bed keeps its volume, and so does the bed (each within 0.1% over 12 s, the bed moving more than 5 mm)', moved > 0.005 && Math.abs(b.w - a.w) / a.w < 0.001 && Math.abs(b.b - a.b) / a.b < 0.001,
+      'water ' + (100 * (b.w - a.w) / a.w).toFixed(3) + '%, bed ' + (100 * (b.b - a.b) / a.b).toFixed(3) + '%; bed moved up to ' + (moved * 1000).toFixed(1) + ' mm');
   }
 
   console.log(`\n${pass} passed, ${fail} failed`);

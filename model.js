@@ -7,7 +7,8 @@
 //   projection, conservative directional-split PLIC volume of fluid (Weymouth-Yue).
 //
 // The interface hands the model a material raster (see MODEL EXTENSION POINT in index.html).
-// Solid and sediment cells are walls (sediment moves in stage 4). Porous and plant cells are
+// Solid and sediment are walls, cut along the drawn outline where the raster says how much of each
+// cell they cover (cut cells: see CUT below); the sediment bed moves. Porous and plant cells are
 // water with drag: Darcy-Forchheimer for porous (van Gent coefficients, superficial velocity,
 // as OpenFOAM's porosityForce), 1/2 Cd a |u| u on horizontal flow for plants. Turbulence is a
 // Smagorinsky eddy viscosity; walls and the bed have log-law friction with ks = 2.5 d50.
@@ -549,22 +550,21 @@ fn cut(s:f32) -> f32 { return select(1.0 + s, s, s > 0.0); }
       var mv = 0.5*(abs(d) - mx);
       if (d > 0.0) { mv = min(mv, min(za - bed[3u*(a)+1u], bed[3u*(b)+2u] - 0.01*prm.dx - zb)); mv = max(mv, 0.0); bed[3u*(a)] = za - mv; bed[3u*(b)] = zb + mv; }
       else { mv = min(mv, min(zb - bed[3u*(b)+1u], bed[3u*(a)+2u] - 0.01*prm.dx - za)); mv = max(mv, 0.0); bed[3u*(b)] = zb - mv; bed[3u*(a)] = za + mv; }`, 'override PAR: u32;\n'),
-    // cells follow the bed: water <-> sediment inside the erodible zone; new sediment records its
-    // mix, the time it was laid down, and its roughness; water it displaces moves up a cell
-    sedCells: K([['solid', 'u'], ['f', 'f'], ['bed', 'f'], ['cell', 'f'], ['colx', 'f'], ['tb', 'f'], ['ks', 'f'], ['cs', 'f'], ['SP', 'U']], `if (c >= prm.nx*prm.nz) {return;}
+    // the sediment's cells follow the bed: a cell holds sediment (sedm) when its centre is under the bed
+    // surface, inside the erodible zone; new sediment records its mix, the time it was laid down, and
+    // its roughness. What the water sees of the bed is bedCells' business (cut cells).
+    sedCells: K([['sedm', 'u'], ['bed', 'f'], ['cell', 'f'], ['colx', 'f'], ['tb', 'f'], ['ks', 'f'], ['cs', 'f'], ['SP', 'U']], `if (c >= prm.nx*prm.nz) {return;}
       if (spv(13u) < 0.5) { return; }
       let N = prm.nx; let i = c % N; let k = c / N; let z = bed[3u*(i)]; if (z < 0.0) { return; }
       let zc = (f32(k) + 0.5)*prm.dx;
       if (zc <= bed[3u*(i)+1u] || zc >= bed[3u*(i)+2u]) { return; }
-      let want = zc < z; let isS = solid[c] != 0u;
+      let want = zc < z; let isS = sedm[c] != 0u;
       if (want && !isS) {
-        solid[c] = 1u;
-        if (k + 1u < prm.nz) { f[c+N] = min(1.0, f[c+N] + f[c]); }
-        f[c] = 0.0;
+        sedm[c] = 1u;
         // a new cell continues the active layer under it (which already took in what arrived);
         // only on a bare floor does it take the arriving mix
         var m = vec3f(colx[6u*i+3u], colx[6u*i+4u], colx[6u*i+5u]);
-        if (k > 0u && solid[c-N] != 0u) {
+        if (k > 0u && sedm[c-N] != 0u) {
           let mb = vec3f(cell[4u*(c-N)], cell[4u*(c-N)+1u], cell[4u*(c-N)+2u]); let tb2 = mb.x + mb.y + mb.z;
           if (tb2 > 1e-6) { m = mb/tb2; }
         }
@@ -573,23 +573,64 @@ fn cut(s:f32) -> f32 { return select(1.0 + s, s, s > 0.0); }
         cs[3u*c] = 0.0; cs[3u*c+1u] = 0.0; cs[3u*c+2u] = 0.0;
       } else if (!want && isS) {
         // the half cell of sediment left under the surface merges into the new top cell below
-        if (k > 0u && solid[c-N] != 0u) {
+        if (k > 0u && sedm[c-N] != 0u) {
           let ma = vec3f(cell[4u*c], cell[4u*c+1u], cell[4u*c+2u]); let mb = vec3f(cell[4u*(c-N)], cell[4u*(c-N)+1u], cell[4u*(c-N)+2u]);
           let ta = ma.x + ma.y + ma.z; let tbb = mb.x + mb.y + mb.z;
           if (ta > 1e-6 && tbb > 1e-6) { let mm2 = (ma/ta + 2.0*mb/tbb)/3.0; cell[4u*(c-N)] = mm2.x; cell[4u*(c-N)+1u] = mm2.y; cell[4u*(c-N)+2u] = mm2.z; }
         }
-        solid[c] = 0u;
-        f[c] = select(0.0, 1.0, k + 1u < prm.nz && f[min(c + N, prm.nx*prm.nz - 1u)] > 0.5);
+        sedm[c] = 0u;
         cs[3u*c] = 0.0; cs[3u*c+1u] = 0.0; cs[3u*c+2u] = 0.0;
       }`),
-    // the moving bed keeps whole cells for now: inside the erodible zone the solid fraction follows the
-    // cells sedCells has flipped, and the cut-cell geometry is rebuilt from it
-    sedSf: K([['solid', 'u'], ['sf', 'f'], ['bed', 'f'], ['SP', 'U']], `if (c >= prm.nx*prm.nz) {return;}
+    // The bed as the water sees it: inside the erodible zone the solid fraction of each cell follows the
+    // bed height (so the bed is cut cells, and moves smoothly through them), on top of whatever fixed
+    // shape also covers the cell (sf0). The cut-cell geometry is then rebuilt from sf.
+    // Water: f is the water's share of the open volume and stays as it is while the bed moves through a
+    // cell, and a cell that opens (the bed has dropped out of a closed cell) starts as water if there is
+    // water above it; colWater then puts the column's water right at its surface, so the water a rising
+    // bed displaces lifts the surface and a falling bed lowers it. Suspended sand keeps its amount (its
+    // concentration rises as the cell's open volume shrinks).
+    // CUTB 0 keeps whole cells (the cell is solid when its centre is under the bed), for comparison.
+    bedCells: K([['solid', 'u'], ['sf', 'f'], ['bed', 'f'], ['f', 'f'], ['cs', 'f'], ['th', 'f'], ['ks', 'f'], ['sf0', 'f'], ['SP', 'U']], `if (c >= prm.nx*prm.nz) {return;}
       if (spv(13u) < 0.5) { return; }
-      let i = c % prm.nx; let k = c / prm.nx; if (bed[3u*i] < 0.0) { return; }
+      let N = prm.nx; let i = c % N; let k = c / N; let z = bed[3u*i]; if (z < 0.0) { return; }
       let zc = (f32(k) + 0.5)*prm.dx;
       if (zc <= bed[3u*i+1u] || zc >= bed[3u*i+2u]) { return; }
-      sf[c] = select(0.0, 1.0, solid[c] != 0u);`),
+      var sb = clamp(z/prm.dx - f32(k), 0.0, 1.0); if (CUTB < 0.5) { sb = select(0.0, 1.0, zc < z); }
+      let sn = max(sb, sf0[c]); let closed = sn >= 1.0 - CLOSE; let told = th[c];
+      if (solid[c] != 0u && !closed) {
+        f[c] = select(0.0, 1.0, k + 1u < prm.nz && f[min(c + N, N*prm.nz - 1u)] > 0.5);
+        cs[3u*c] = 0.0; cs[3u*c+1u] = 0.0; cs[3u*c+2u] = 0.0;
+      } else if (!closed && told > 0.0) {
+        let r = min(told/(1.0 - sn), 2.0); cs[3u*c] *= r; cs[3u*c+1u] *= r; cs[3u*c+2u] *= r;
+      }
+      // a cut cell whose centre is above the bed takes the roughness of the sediment under it; an open one has none
+      if (zc >= z && sf0[c] <= 0.0) { if (sn > 1e-4 && k > 0u) { ks[c] = ks[c-N]; } else { ks[c] = 0.0; } }
+      sf[c] = sn;`, 'override CLOSE: f32 = 0.05;\noverride CUTB: f32 = 1.0;\n'),
+    // per column, after bedCells and before the geometry is rebuilt (th is still the old open volume, sf
+    // the new solid fraction): the water the bed's move has made or taken (f kept while the open volume
+    // changed) is taken from or given back to the column's surface, so the column keeps its water
+    colWater: K([['f', 'f'], ['th', 'f'], ['sf', 'f'], ['bed', 'f'], ['SP', 'U']], `let i = c; if (i >= prm.nx) {return;}
+      if (spv(13u) < 0.5 || bed[3u*i] < 0.0) { return; }
+      let N = prm.nx; var dW = 0.0; var top = -1; var stop = -1; var started = false; var done = false;
+      for (var k = 0u; k < prm.nz; k++) {
+        let q = i + N*k; let tn = tnew(q); let to = th[q];
+        if (tn != to) { dW += f[q]*(tn - to); }
+        // the connected water from the bed up: top is its highest cell over half full, stop the cell above it
+        if (!done && tn > 0.0) { started = true; if (f[q] > 0.5) { top = i32(k); } else { stop = i32(k); done = true; } }
+        else if (!done && started && tn <= 0.0) { done = true; }
+      }
+      var need = -dW; if (abs(need) < 1e-9 || (top < 0 && stop < 0)) { return; }
+      // add at the top water cell and upward; take from the highest cell that holds water and downward
+      // (a column with only a film on its bed: the film's own cell)
+      var k = top; if (top < 0 || (need < 0.0 && stop >= 0 && f[i + N*u32(stop)] > 0.0)) { k = stop; }
+      for (var it = 0; it < 4; it++) {
+        if (k < 0 || k >= i32(prm.nz)) { break; }
+        let q = i + N*u32(k); let tn = tnew(q); if (tn <= 0.0) { break; }
+        let d = min(abs(need), select(f[q], 1.0 - f[q], need > 0.0)*tn);
+        f[q] = clamp(f[q] + sign(need)*d/tn, 0.0, 1.0); need -= sign(need)*d;
+        if (abs(need) < 1e-9) { break; }
+        k += select(-1, 1, need > 0.0);
+      }`, 'override CLOSE: f32 = 0.05;\nfn tnew(q:u32) -> f32 { let s = sf[q]; return select(1.0 - s, 0.0, s >= 1.0 - CLOSE); }\n'),
     // suspended load per class: carried by the flow, settling at the fall velocity, mixed by
     // K = kappa u* z' (1 - z'/h) + nu (z' above the bed, h the local depth: the classic
     // parabolic profile behind the Rouse equation). First-order upwind, conservative; nothing
@@ -599,32 +640,34 @@ fn cut(s:f32) -> f32 { return select(1.0 + s, s, s > 0.0); }
     // rides in the upper half of the eta buffer (a kernel may bind eight buffers).
     susAdv: K([['u', 'f'], ['w', 'f'], ['typ', 'u'], ['cs', 'f'], ['co', 'f'], ['bed', 'f'], ['eta', 'f'], ['cg', 'f'], ['SP', 'U']], `if (c >= prm.nx*prm.nz) {return;}
       let N = prm.nx; let W = prm.nx + 1u; let i = c % N; let k = c / N; let dx = prm.dx;
-      if (typ[c] != 1u || spv(13u) < 0.5) { co[3u*c] = cs[3u*c]; co[3u*c+1u] = cs[3u*c+1u]; co[3u*c+2u] = cs[3u*c+2u]; return; }
+      // sand is carried in water cells whose centre is above the bed; the sliver of a cut cell under it holds none
+      if (!sand(c, i, k) || spv(13u) < 0.5) { co[3u*c] = cs[3u*c]; co[3u*c+1u] = cs[3u*c+1u]; co[3u*c+2u] = cs[3u*c+2u]; return; }
       let zb = max(bed[3u*i], 0.0); let h = max(eta[i] - zb, dx); let us = eta[prm.nx + i];
       let aW = cg[4u*c]; let aS = cg[4u*c+1u]; let aE = cg[4u*c+3u]; var aN = 0.0; if (k + 1u < prm.nz) { aN = cg[4u*(c+N)+1u]; } let to = cg[4u*c+2u];
       for (var q = 0u; q < 3u; q++) {
         let ws = spv(3u + q); let C = cs[3u*c+q];
         // second-order upwind with a minmod limiter (first order next to walls, air and the bed)
         var fe = 0.0;
-        if (i + 1u < N) { let cn = c + 1u; if (typ[cn] == 1u) { let ue = u[i+1u+W*k];
+        if (i + 1u < N) { let cn = c + 1u; if (sand(cn, i + 1u, k)) { let ue = u[i+1u+W*k];
           let ce = select(face(cv(i32(i)+2, i32(k), q, cs[3u*cn+q]), cs[3u*cn+q], C), face(cv(i32(i)-1, i32(k), q, C), C, cs[3u*cn+q]), ue > 0.0);
           fe = ue*ce - kmix(k, us, zb, h)*(cs[3u*cn+q] - C)/dx; } }
         else if (prm.mode < 0.5) { fe = max(u[i+1u+W*k], 0.0)*C; }
         var fw = 0.0;
-        if (i > 0u) { let cn = c - 1u; if (typ[cn] == 1u) { let uw = u[i+W*k];
+        if (i > 0u) { let cn = c - 1u; if (sand(cn, i - 1u, k)) { let uw = u[i+W*k];
           let cw = select(face(cv(i32(i)+1, i32(k), q, C), C, cs[3u*cn+q]), face(cv(i32(i)-2, i32(k), q, cs[3u*cn+q]), cs[3u*cn+q], C), uw > 0.0);
           fw = uw*cw - kmix(k, us, zb, h)*(C - cs[3u*cn+q])/dx; } }
         else { fw = select(min(u[i+W*k], 0.0)*C, u[i+W*k]*C, prm.mode < 0.5 && spv(14u) > 0.5); }   // equilibrium supply: a river brings in what it carries (zero gradient, as for bedload); else clear water in
         var fN = 0.0;
-        if (k + 1u < prm.nz) { let cn = c + N; if (typ[cn] == 1u) { let wn = w[i+N*(k+1u)] - ws;
+        if (k + 1u < prm.nz) { let cn = c + N; if (sand(cn, i, k + 1u)) { let wn = w[i+N*(k+1u)] - ws;
           let cnf = select(face(cv(i32(i), i32(k)+2, q, cs[3u*cn+q]), cs[3u*cn+q], C), face(cv(i32(i), i32(k)-1, q, C), C, cs[3u*cn+q]), wn > 0.0);
           fN = wn*cnf - kmixz(k + 1u, us, zb, h)*(cs[3u*cn+q] - C)/dx; } }
         var fs = 0.0;
-        if (k > 0u) { let cn = c - N; if (typ[cn] == 1u) { let wsf = w[i+N*k] - ws;
+        if (k > 0u) { let cn = c - N; if (sand(cn, i, k - 1u)) { let wsf = w[i+N*k] - ws;
           let csf = select(face(cv(i32(i), i32(k)+1, q, C), C, cs[3u*cn+q]), face(cv(i32(i), i32(k)-2, q, cs[3u*cn+q]), cs[3u*cn+q], C), wsf > 0.0);
           fs = wsf*csf - kmixz(k, us, zb, h)*(C - cs[3u*cn+q])/dx; } }
         co[3u*c+q] = max(C - prm.dt/dx*(aE*fe - aW*fw + aN*fN - aS*fs)/to, 0.0);
-      }`, MM + `fn kmix(k:u32, us:f32, zb:f32, h:f32) -> f32 { let z = clamp((f32(k) + 0.5)*prm.dx - zb, 0.0, h); return 0.41*us*z*(1.0 - z/h) + 1e-6; }
+      }`, MM + `fn sand(cc:u32, i:u32, k:u32) -> bool { if (typ[cc] != 1u) { return false; } let z = bed[3u*i]; return !(z >= 0.0 && (f32(k) + 0.5)*prm.dx < z); }
+fn kmix(k:u32, us:f32, zb:f32, h:f32) -> f32 { let z = clamp((f32(k) + 0.5)*prm.dx - zb, 0.0, h); return 0.41*us*z*(1.0 - z/h) + 1e-6; }
 fn kmixz(k:u32, us:f32, zb:f32, h:f32) -> f32 { let z = clamp(f32(k)*prm.dx - zb, 0.0, h); return 0.41*us*z*(1.0 - z/h) + 1e-6; }
 // the concentration in cell (i, k), or the fallback where that cell is not water (zero gradient)
 fn cv(i:i32, k:i32, q:u32, fb:f32) -> f32 { if (i < 0 || k < 0 || i >= i32(prm.nx) || k >= i32(prm.nz)) { return fb; } let c = u32(i) + prm.nx*u32(k); if (typ[c] != 1u) { return fb; } return cs[3u*c+q]; }
@@ -636,16 +679,16 @@ fn face(cuu:f32, cu:f32, cd:f32) -> f32 { return cu + 0.5*vl(cu - cuu, cd - cu);
 `),
     // bed exchange per column: pickup E = ws c_a (van Rijn 1984 reference concentration, only
     // where u* > ws), settling D = ws C at the first water cell; the net (D - E) goes to Exner
-    susBed: K([['f', 'f'], ['solid', 'u'], ['bed', 'f'], ['cell', 'f'], ['cs', 'f'], ['colx', 'f'], ['ust', 'f'], ['ustK', 'f'], ['SP', 'U']], `let i = c; if (i >= prm.nx) {return;}
+    susBed: K([['typ', 'u'], ['bed', 'f'], ['cell', 'f'], ['cs', 'f'], ['colx', 'f'], ['ust', 'f'], ['ustK', 'f'], ['tho', 'f'], ['SP', 'U']], `let i = c; if (i >= prm.nx) {return;}
       colx[6u*i] = 0.0; colx[6u*i+1u] = 0.0; colx[6u*i+2u] = 0.0;
       let z = bed[3u*i]; if (z < 0.0 || spv(13u) < 0.5) { ustK[i] = 0.0; return; }
       let N = prm.nx; let dx = prm.dx;
       let k1 = u32(clamp(ceil(z/dx - 0.5), 0.0, f32(prm.nz) - 1.0)); let c1 = i + N*k1;
-      if (solid[c1] != 0u || f[c1] < 0.5) { ustK[i] = 0.0; return; }
+      if (typ[c1] != 1u) { ustK[i] = 0.0; return; }
       // mixing in the water column follows a smoothed u*, relaxed over one eddy turnover (h / u*,
       // kept between 1 and 30 s): depth-scale mixing does not follow every flicker of the bed shear,
       // and a profile that switches with it averages flatter than Rouse
-      var kt = k1; while (kt + 1u < prm.nz && solid[i + N*(kt + 1u)] == 0u && f[i + N*(kt + 1u)] > 0.5) { kt++; }
+      var kt = k1; while (kt + 1u < prm.nz && typ[i + N*(kt + 1u)] == 1u) { kt++; }
       let hl = max(f32(kt + 1u)*dx - z, dx);
       let tau = clamp(hl/max(ustK[i], 1e-3), 1.0, 30.0);
       ustK[i] = ustK[i] + (ust[i] - ustK[i])*min(prm.dt/tau, 1.0);
@@ -662,10 +705,10 @@ fn face(cuu:f32, cu:f32, cd:f32) -> f32 { return cu + 0.5*vl(cu - cuu, cd - cu);
           let ca = min(0.015*d*pow(T, 1.5)/(a*pow(Ds, 0.3)), 0.05);
           E = fr[q]*ws*ca;
         }
-        let Cb = cs[3u*c1+q]; var D = ws*Cb;
+        let Cb = cs[3u*c1+q]; var D = ws*Cb; let t1 = max(tho[c1], 0.3);      // the cell's open share (the bed cuts it)
         // a cell cannot drop more than it holds, or pick up more than the bed can give
-        D = min(D, Cb*dx/prm.dt);
-        cs[3u*c1+q] = max(Cb + prm.dt*(E - D)/dx, 0.0);
+        D = min(D, Cb*t1*dx/prm.dt);
+        cs[3u*c1+q] = max(Cb + prm.dt*(E - D)/(t1*dx), 0.0);
         colx[6u*i+q] = D - E;
       }`),
     // flexible plants (Luhar & Nepf 2011), per column: the Cauchy number Ca = rho Cd d u^2 l^3 / EI
@@ -1614,6 +1657,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       // cut cells: solid fraction, the solid's line and wall length, open volume, face views, apertures, the lip
       // of side faces, the water level, and aperture x beta for the pressure operator
       sf: buf(N), geo: buf(4 * N), th: buf(N), fa: buf(4 * N), AU: buf(NU), AW: buf(NW), zU: buf(NU), lam: buf(N), CU: buf(NU), CW: buf(NW), cg: buf(4 * N),
+      sedm: buf(N), sf0: buf(N),     // which cells hold sediment (centre under the bed); the fixed shapes' share of each cell
     };
     const P0 = ubuf();
     const SPU = M.device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -1673,8 +1717,10 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       wireStep: D('wireStep', P0, [B.u, B.w, B.f, B.solid, B.eta, B.WB, WU], WIRE.W * WIRE.R * WIRE.K),
       plantBend: D('plantBend', P0, [B.u, B.pl, B.pf, B.po], nx),
       susAdv: D('susAdv', P0, [B.u, B.w, B.typ, B.cs, B.cs2, B.bed, B.eta, B.cg, SPU], N),
-      susBed: D('susBed', P0, [B.f, B.solid, B.bed, B.cell, B.cs, B.colx, B.ust, B.ustK, SPU], nx),
-      sedCells: D('sedCells', P0, [B.solid, B.f, B.bed, B.cell, B.colx, B.tb, B.ks, B.cs, SPU], N), sedSf: D('sedSf', P0, [B.solid, B.sf, B.bed, SPU], N),
+      susBed: D('susBed', P0, [B.typ, B.bed, B.cell, B.cs, B.colx, B.ust, B.ustK, B.th, SPU], nx),
+      sedCells: D('sedCells', P0, [B.sedm, B.bed, B.cell, B.colx, B.tb, B.ks, B.cs, SPU], N),
+      colWater: D('colWater', P0, [B.f, B.th, B.sf, B.bed, SPU], nx, { CLOSE: CUT.close }),
+      bedCells: D('bedCells', P0, [B.solid, B.sf, B.bed, B.f, B.cs, B.th, B.ks, B.sf0, SPU], N, { CLOSE: CUT.close, CUTB: M.cutCells === false ? 0 : 1 }),
       macU: D('macU', P0, [B.u, B.w, B.u2, B.uM, B.typ, B.th], NU, ADVC()), macW: D('macW', P0, [B.u, B.w, B.w2, B.wM, B.typ, B.th], NW, ADVC()),
       bcU: D('bcU', P0, [B.u, B.solid, B.tb, B.eta, B.ks, B.lam, B.AU, B.zU], NU), bcW: D('bcW', P0, [B.w, B.solid, B.AW], NW),
       spongeU: D('spongeU', P0, [B.u], NU), spongeW: D('spongeW', P0, [B.w], NW),
@@ -1746,10 +1792,17 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       zfix[i] = kx * dx; zcap[i] = ku * dx;
       // the bed height inside its cells: the drawn bed's coverage (raster.frac) when the interface gives
       // it, so a gentle slope starts as a slope and not as whole-cell steps; else the whole cells
-      if (raster.frac) { let z = kx * dx; for (let k = kx; k < ku; k++) { const fr = raster.frac[i + nx * k]; if (!(fr > 0)) break; z += Math.min(1, fr) * dx; } zs[i] = Math.max(Math.min(z, ku * dx - 0.01 * dx), kx * dx); }
+      // (whole cells, then the first partly covered one: a partly covered cell above that is some other shape's edge)
+      if (raster.frac) { let z = kx * dx; for (let k = kx; k < ku; k++) { const fr = raster.frac[i + nx * k]; if (!(fr > 0)) break; z += Math.min(1, fr) * dx; if (fr < 1) break; } zs[i] = Math.max(Math.min(z, ku * dx - 0.01 * dx), kx * dx); }
       else zs[i] = kf * dx;
     }
-    M.bed0 = { solid: solid.slice(), sf, ks: ks.slice(), comp, tdep, zs, zfix, zcap, mat: m.slice() };
+    // which cells hold sediment or solid by their centre (the sediment's own bookkeeping), and the fixed
+    // shapes' share of each cell inside the erodible zone (what covers a cell beyond the bed's own height)
+    const sedm = new Uint32Array(N), sf0 = sf.slice();
+    for (let c = 0; c < N; c++) sedm[c] = (m[c] === 1 || m[c] === 4) ? 1 : 0;
+    for (let i = 0; i < nx; i++) { if (zs[i] < 0) continue;
+      for (let k = Math.round(zfix[i] / dx); k < Math.round(zcap[i] / dx); k++) { const c = i + nx * k, sb = Math.min(Math.max(zs[i] / dx - k, 0), 1); sf0[c] = sf[c] > sb + 0.02 ? sf[c] : 0; } }
+    M.bed0 = { solid: solid.slice(), sf, sf0, sedm, ks: ks.slice(), comp, tdep, zs, zfix, zcap, mat: m.slice() };
     // plant columns: the lowest run of plant cells in each column (base, length, stem, Cd, EI)
     const pl = new Float32Array(5 * nx), pf = new Float32Array(N).fill(1); M.hasPlants = false;
     for (let i = 0; i < nx; i++) {
@@ -1809,7 +1862,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     const nx = M.grid.nx, N = b.solid.length, bed = new Float32Array(3 * nx), cell = new Float32Array(4 * N), colx = new Float32Array(6 * nx);
     for (let i = 0; i < nx; i++) { bed[3 * i] = b.zs[i]; bed[3 * i + 1] = b.zfix[i]; bed[3 * i + 2] = b.zcap[i]; colx[6 * i + 3] = colx[6 * i + 4] = colx[6 * i + 5] = 1 / 3; }
     for (let c = 0; c < N; c++) { cell[4 * c] = b.comp[3 * c]; cell[4 * c + 1] = b.comp[3 * c + 1]; cell[4 * c + 2] = b.comp[3 * c + 2]; cell[4 * c + 3] = b.tdep[c]; }
-    writeGeometry(b.sf); q.writeBuffer(B.ks, 0, b.ks); q.writeBuffer(B.bed, 0, bed); q.writeBuffer(B.cell, 0, cell); q.writeBuffer(B.colx, 0, colx);
+    writeGeometry(b.sf); q.writeBuffer(B.ks, 0, b.ks); q.writeBuffer(B.sedm, 0, b.sedm); q.writeBuffer(B.sf0, 0, b.sf0); q.writeBuffer(B.bed, 0, bed); q.writeBuffer(B.cell, 0, cell); q.writeBuffer(B.colx, 0, colx);
     q.writeBuffer(B.cs, 0, new Float32Array(3 * N));
     M.solidHost = b.solid; M.sfHost = b.sf; M.zsHost = b.zs.slice(); M.bedRange = [0, 0];
   }
@@ -1926,7 +1979,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       pass.end(); enc.copyBufferToBuffer(B.cs2, 0, B.cs, 0, M.S.N * 12); pass = enc.beginComputePass();
       run(pass, d.susBed); run(pass, d.sedFlux); run(pass, d.sedExner);
       for (let a = 0; a < 4; a++) { run(pass, d.sedAvalR); run(pass, d.sedAvalB); }
-      run(pass, d.sedCells); run(pass, d.sedSf); run(pass, d.geoC); run(pass, d.geoU); run(pass, d.geoW); run(pass, d.packG);
+      run(pass, d.sedCells); run(pass, d.bedCells); run(pass, d.colWater); run(pass, d.geoC); run(pass, d.clearSolid); run(pass, d.geoU); run(pass, d.geoW); run(pass, d.packG);
     }
     pass.end();
   }
@@ -1983,12 +2036,12 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
   function readBed() {
     if (!M.S || !M.bed0) return;
     M.bedBusy = true; const gen = M.gen;
-    const B = M.S.B, names = ['solid', 'cell', 'bed'], st = {}, e = M.device.createCommandEncoder();
+    const B = M.S.B, names = ['sedm', 'cell', 'bed'], st = {}, e = M.device.createCommandEncoder();
     for (const n of names) { st[n] = M.device.createBuffer({ size: B[n].size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }); e.copyBufferToBuffer(B[n], 0, st[n], 0, B[n].size); }
     M.device.queue.submit([e.finish()]);
     Promise.all(names.map(n => st[n].mapAsync(GPUMapMode.READ))).then(() => {
       if (gen !== M.gen) { for (const n of names) { st[n].unmap(); st[n].destroy(); } M.bedBusy = false; return; }
-      const N = M.grid.nx * M.grid.nz, solid = new Uint32Array(st.solid.getMappedRange().slice(0, N * 4));
+      const N = M.grid.nx * M.grid.nz, solid = new Uint32Array(st.sedm.getMappedRange().slice(0, N * 4));
       const cell = new Float32Array(st.cell.getMappedRange().slice(0, 4 * N * 4)), bed = new Float32Array(st.bed.getMappedRange().slice(0, 3 * M.grid.nx * 4));
       const comp = new Float32Array(3 * N), tdep = new Float32Array(N), zs = new Float32Array(M.grid.nx);
       for (let c = 0; c < N; c++) { comp[3 * c] = cell[4 * c]; comp[3 * c + 1] = cell[4 * c + 1]; comp[3 * c + 2] = cell[4 * c + 2]; tdep[c] = cell[4 * c + 3]; }

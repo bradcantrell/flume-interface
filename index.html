@@ -1699,6 +1699,9 @@ function wire() {
 //   canopy:   p1 = frontal area per volume (1/m), p2 = drag coefficient, p3 = stem diameter (m),
 //             p4 = flexural rigidity EI (N m2)
 //   sediment: cls = grain class (index into GRAIN)
+//   frac[c]:  how much of the cell solid or sediment covers (0 to 1; mat goes by the cell's centre).
+//             The outlines are drawn from it, and the model cuts its cells by it, so a slope acts as
+//             a slope and not as steps. A raster without frac means whole cells.
 // The view: { x0, z0, s (CSS px per metre), ve (vertical exaggeration), cw, ch (CSS px), dpr };
 // a world point (x, z) is at ((x - x0) * s, ch - (z - z0) * s * ve) in CSS px.
 // ═════════════════════════════════════════════════════════════════════════════
