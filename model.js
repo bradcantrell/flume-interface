@@ -2081,6 +2081,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     readBed() { readBed(); },                // start the page's bed readback (for the restart check)
     comb: () => COMB, wire: () => WIRE,
     async readColumns() { readColumns(); while (M.colBusy) await new Promise(r => setTimeout(r, 2)); },
+    // the columns' discharge, water depth and surface as they are now (q, h, eta per column)
+    async columns() { const e = M.device.createCommandEncoder(), ps = e.beginComputePass(); run(ps, M.S.d.colQ); ps.end(); M.device.queue.submit([e.finish()]); return (await M.debug.read('egl')).subarray(0, 3 * M.grid.nx); },
     async read(name) {
       const B = M.S.B[name], n = B.size / 4;
       const st = M.device.createBuffer({ size: B.size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });

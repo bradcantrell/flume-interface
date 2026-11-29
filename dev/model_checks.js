@@ -682,6 +682,32 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     check('a bed readback started before the restart is dropped (a new one is applied)', staleApplied === 0 && applied === 1, 'stale applied ' + staleApplied + ', new applied ' + (applied - staleApplied));
   }
 
+  // 34. a smooth hump (audit I2): a cosine hump 0.1 m high and 2 m long under 0.30 m of water, wall
+  //     friction off. The flow speeds up over the crest and slows down again behind it; with nothing
+  //     to rub against, the energy line E = eta + U^2/2g should come out as level as it went in. The
+  //     bed is given as the page gives it: material by the cell centre, plus the fraction of each
+  //     cell the bed covers (frac), which is what lets the model cut its cells along the slope
+  if (want('hump')) {
+    const rows = []; let ok = true;
+    for (const hdx of [0.02, 0.01]) {
+      const zb = 0.02, hd = 0.30, q = 0.12, bed = (x) => zb + (Math.abs(x - 4) < 1 ? 0.05 * (1 + Math.cos(Math.PI * (x - 4))) : 0);
+      const r = flume(10, 0.6, hdx, (x, z) => (z < bed(x) ? 1 : 0)); r.frac = new Float32Array(r.nx * r.nz);
+      for (let i = 0; i < r.nx; i++) for (let k = 0; k < r.nz; k++) { const fr = (bed((i + 0.5) * hdx) - k * hdx) / hdx; if (fr <= 0) break; r.frac[i + r.nx * k] = Math.min(1, fr); }
+      M.wallFriction = false;
+      await setup(r, { type: 'river', h0: zb + hd, q, hout: hd });
+      const dt = stepFor(hdx, 1.2); await M.debug.steps(Math.round(60 / dt), dt);
+      // 15 s means of the columns' discharge, water depth and surface (what the measured section draws)
+      const nx = r.nx, Q = new Float64Array(nx), Hh = new Float64Array(nx), Et = new Float64Array(nx); let n = 0;
+      for (let t = 0; t < 15; t += 0.5) { await M.debug.steps(Math.round(0.5 / dt), dt); const a = await M.debug.columns(); for (let i = 0; i < nx; i++) { Q[i] += a[3 * i]; Hh[i] += a[3 * i + 1]; Et[i] += a[3 * i + 2]; } n++; }
+      const E = (x) => { const i = Math.round(x / hdx); return Et[i] / n + (Q[i] / Hh[i]) ** 2 / (2 * g); };
+      const ic = Math.round(4 / hdx), vh = (Q[ic] / Hh[ic]) ** 2 / (2 * g), loss = E(2) - E(7);
+      M.wallFriction = true;
+      ok = ok && isFinite(loss) && Math.abs(loss) < 0.001;
+      rows.push((hdx * 100) + ' cm: ' + (loss * 1000).toFixed(2) + ' mm (2 to crest ' + ((E(2) - E(4)) * 1000).toFixed(2) + ', crest to 7 m ' + ((E(4) - E(7)) * 1000).toFixed(2) + '; crest velocity head ' + (vh * 1000).toFixed(1) + ' mm, q at 2, 4, 7 m ' + [2, 4, 7].map(x => (Q[Math.round(x / hdx)] / n).toFixed(4)).join(' ') + ')');
+    }
+    check('a smooth hump without wall friction keeps its energy line level (loss from 2 to 7 m under 1 mm at 2 and 1 cm cells)', ok, rows.join('; '));
+  }
+
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();
