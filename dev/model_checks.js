@@ -596,6 +596,34 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     M.fluxSurf = null;
   }
 
+  // diagnostic (only with FLUME_FAST_DIAG): where the fastest faces next to water are in a dam break, and
+  // whether air trapped inside the water sits beside them (2026-11-29: impact jets, see research/fix-stage7)
+  if (process.env.FLUME_FAST_DIAG) {
+    const fdx = 0.01, r = flume(6, 1.0, fdx, () => 0), nx = r.nx, nz = r.nz, W = nx + 1;
+    await setup(r, { type: 'wave', h0: 0.05, H: 0, T: 2, farEnd: 'wall', absorb: false });
+    const f0 = new Float32Array(nx * nz); for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) { const x = (i + 0.5) * fdx, z = (k + 0.5) * fdx; f0[i + nx * k] = (z < 0.05 || (x < 1.5 && z < 0.6)) ? 1 : 0; }
+    M.debug.write('f', f0); M.particles = false;
+    let t = 0, vmax = 3.5, peak = 0, nOver = 0, nAll = 0;
+    while (t < +(process.env.FLUME_FAST_T || 2.5)) {
+      const dt = Math.min(0.3 * fdx / Math.max(vmax, 0.6), 0.02); await M.debug.steps(5, dt); t += 5 * dt;
+      const u = await M.debug.read('u'), w = await M.debug.read('w'), f = await M.debug.read('f'); vmax = 0; let at = null;
+      const fa = (i, k) => (i < 0 || k < 0 || i >= nx || k >= nz) ? 0 : f[i + nx * k];
+      for (let k = 0; k < nz; k++) for (let i = 1; i < nx; i++) { const v = Math.abs(u[i + W * k]); if ((fa(i - 1, k) > 0.5 || fa(i, k) > 0.5) && v > vmax) { vmax = v; at = ['u', i, k]; } }
+      for (let k = 1; k < nz; k++) for (let i = 0; i < nx; i++) { const v = Math.abs(w[i + nx * k]); if ((fa(i, k - 1) > 0.5 || fa(i, k) > 0.5) && v > vmax) { vmax = v; at = ['w', i, k, w[i + nx * k], u[i + W * k], u[i + 1 + W * k]]; } }
+      peak = Math.max(peak, vmax); nAll++; if (vmax > 5) nOver++;
+      // is the air beside the fast face open to the sky? flood air (f < 0.5) from the top row
+      if (at && vmax > 8) { const open = new Uint8Array(nx * nz), st = []; for (let i = 0; i < nx; i++) { const c = i + nx * (nz - 1); if (f[c] < 0.5) { open[c] = 1; st.push(c); } }
+        while (st.length) { const c = st.pop(), i = c % nx, k = (c / nx) | 0; for (const [ii, kk] of [[i-1,k],[i+1,k],[i,k-1],[i,k+1]]) { if (ii < 0 || kk < 0 || ii >= nx || kk >= nz) continue; const n = ii + nx * kk; if (!open[n] && f[n] < 0.5) { open[n] = 1; st.push(n); } } }
+        let enc = 0, air = 0; const [, i0, k0] = at; for (let kk = k0 - 2; kk <= k0 + 1; kk++) for (let ii = i0 - 2; ii <= i0 + 1; ii++) { if (ii < 0 || kk < 0 || ii >= nx || kk >= nz) continue; const n = ii + nx * kk; if (f[n] < 0.5) { air++; if (!open[n]) enc++; } }
+        let encTot = 0; for (let n = 0; n < nx * nz; n++) if (f[n] < 0.5 && !open[n]) encTot++;
+        console.log('  t ' + t.toFixed(3) + ' ' + vmax.toFixed(1) + ' m/s ' + at[0] + (at[3] != null ? ' (w ' + at[3].toFixed(1) + ', u sides ' + at[4].toFixed(1) + ' ' + at[5].toFixed(1) + ')' : '') + ' x ' + (at[1] * fdx).toFixed(2) + ' z ' + (at[2] * fdx).toFixed(2) + ': air cells near ' + air + ', enclosed ' + enc + ' (enclosed air cells in the flume ' + encTot + ')'); }
+      if (vmax > +(process.env.FLUME_FAST_V || 6)) { const [c, i, k] = at; let blk = ''; for (let kk = k + 2; kk >= k - 2; kk--) { let row = ''; for (let ii = i - 3; ii <= i + 2; ii++) row += ' ' + fa(ii, kk).toFixed(2); blk += '\n      ' + row; }
+        let nwet = 0; for (let kk = k - 3; kk <= k + 3; kk++) for (let ii = i - 3; ii <= i + 3; ii++) if (fa(ii, kk) > 0.5) nwet++;
+        console.log('  t ' + t.toFixed(3) + ' s: ' + vmax.toFixed(1) + ' m/s on a ' + c + ' face at x ' + (i * fdx).toFixed(2) + ' z ' + (k * fdx).toFixed(2) + ', wet cells within 3: ' + nwet + ', f around (rows top to bottom):' + blk); }
+    }
+    console.log('  fast diag: peak ' + peak.toFixed(1) + ' m/s, samples over 5 m/s ' + nOver + ' of ' + nAll);
+  }
+
   // 26. spray: a blob under half full in the air falls as a body should (it used to hang, its faces set to 0)
   if (want('droplet')) {
     const ddx = 0.01, r = flume(2, 1.2, ddx, () => 0), nx = r.nx, nz = r.nz;
