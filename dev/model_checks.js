@@ -14,6 +14,8 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
   let M = null;
   globalThis.registerModel = (m) => { M = m; };
   vm.runInThisContext(fs.readFileSync(path.join(__dirname, '..', 'model.js'), 'utf8'), { filename: 'model.js' });
+  if (process.env.FLUME_CS) M.csSmag = +process.env.FLUME_CS;   // diagnostic: Smagorinsky constant (0.17)
+  if (process.env.FLUME_CSR) M.csRoll = +process.env.FLUME_CSR;  // diagnostic: its value within two cells of air
   if (process.env.FLUME_BUB && process.env.FLUME_BUB !== '0') { M.bubbles = true; M.bubEvery = +process.env.FLUME_BUB; }   // diagnostic: closed air pockets rise out as bubbles (off by default, 2026-11-29)
   if (process.env.FLUME_WBL === '0') M.wbl = false;   // diagnostic: river mixing profile under waves (before 2026-11-29)
 
@@ -166,6 +168,58 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
 
   // 6. hydraulic jump below a sluice gate: the depth after the jump matches Belanger's conjugate
   //    depth for the measured depth before it
+  // diagnostic (only with FLUME_JUMPS_DIAG): the jump's roller against laboratory data (2026-11-29, read at
+  // the source): roller length Lr/y1 = 6 (Fr1 - 1) (Wang & Chanson 2015 J. Hydraul. Eng. Eq. 4, 1.5 < Fr1 < 8.5;
+  // Hu & Chanson 2024 measured 0.675 m at Fr1 2.6, y1 7.2 cm); peak surface fluctuation eta'/y1 =
+  // 0.116 (Fr1 - 1)^1.235 (Murzyn & Chanson 2009 as given by Chachereau & Chanson 2010, Fr1 > 2.3; about 0.3
+  // measured at 2.7), in the first half of the roller; air enters as fine bubbles, peak void fraction about
+  // 0.3 near the toe falling fast downstream (Chachereau & Chanson 2010 Fig. 4 at Fr1 3.8): no large cavities
+  if (process.env.FLUME_JUMPS_DIAG) {
+    const zb = 0.02, h1 = 0.04, q = 0.10, Fr = q / (h1 * Math.sqrt(g * h1)), h2 = h1 / 2 * (Math.sqrt(1 + 8 * Fr * Fr) - 1);
+    const rr = flume(8, 0.5, d1, (x, z) => (z < zb ? 4 : (x < 0.1 && z > zb + h1) ? 1 : 0)), nx = rr.nx, nz = rr.nz;
+    await setup(rr, { type: 'river', h0: zb + h1, q, hout: 0.85 * h2 });
+    const dt = stepFor(d1, 3.5); await M.debug.steps(Math.round(+(process.env.FLUME_JUMPS_SPIN || 30) / dt), dt);
+    const T = +(process.env.FLUME_JUMPS_T || 20), every = 0.05, ns = Math.round(T / every);
+    const s1 = new Float64Array(nx), s2 = new Float64Array(nx), hist = []; let nCav = 0, nAir = 0, nWet = 0;
+    const solid = new Uint32Array((await M.debug.read('solid')).slice().buffer);
+    for (let j = 0; j < ns; j++) {
+      await M.debug.steps(Math.max(1, Math.round(every / dt)), dt);
+      const e = await M.debug.read('eta'), f = await M.debug.read('f');
+      const row = new Float32Array(nx); for (let i = 0; i < nx; i++) { const v = e[i] > 0 ? e[i] - zb : 0; s1[i] += v; s2[i] += v * v; row[i] = v; } hist.push(row);
+      // air under the surface between 4 and 7 m: open to the sky or closed (flood from the top row)
+      if (j % 4 === 0) { const open = new Uint8Array(nx * nz), st = []; for (let i = 0; i < nx; i++) { const c = i + nx * (nz - 1); if (f[c] < 0.5) { open[c] = 1; st.push(c); } }
+        while (st.length) { const c = st.pop(), i = c % nx, k = (c / nx) | 0; for (const [ii, kk] of [[i-1,k],[i+1,k],[i,k-1],[i,k+1]]) { if (ii < 0 || kk < 0 || ii >= nx || kk >= nz) continue; const n = ii + nx * kk; if (!open[n] && !solid[n] && f[n] < 0.5) { open[n] = 1; st.push(n); } } }
+        for (let i = Math.round(4 / d1); i < Math.round(7 / d1); i++) { const top = e[i]; if (top <= 0) continue; for (let k = 0; k < nz; k++) { const z = (k + 0.5) * d1; if (z < zb || z > top) continue; const c = i + nx * k; if (solid[c]) continue; nWet++; if (f[c] < 0.5) { nAir++; if (!open[c]) nCav++; } } } }
+    }
+    const mean = Array.from(s1, v => v / ns), sd = Array.from(s2, (v, i) => Math.sqrt(Math.max(v / ns - mean[i] * mean[i], 0)));
+    const sm = (a, r) => a.map((_, i) => { let t = 0, n = 0; for (let j = Math.max(0, i - r); j <= Math.min(nx - 1, i + r); j++) { t += a[j]; n++; } return t / n; });
+    const ms = sm(mean, Math.round(0.025 / d1));
+    // the jump: where the mean depth passes halfway between the depths before and after it; before (y1): the
+    // shallowest mean in the metre upstream of that; after (y2): the mean 1.5-2.5 m downstream; toe x1: walking
+    // back from the middle, where the mean falls under y1 + 0.1 (y2 - y1); roller end: where the mean first
+    // reaches y1 + 0.95 (y2 - y1) (Wang & Chanson 2015 Eq. 3: the mean profile reaches y2 at Lr)
+    let im = Math.round(0.5 / d1); while (im < nx - 1 && ms[im] < 0.5 * (h1 + h2)) im++;
+    let iy = Math.max(0, im - Math.round(1 / d1)); for (let i = iy; i < im; i++) if (ms[i] < ms[iy]) iy = i;
+    const y1 = ms[iy]; let y2 = 0, n2 = 0; for (let i = im + Math.round(1.5 / d1); i < Math.min(nx, im + Math.round(2.5 / d1)); i++) { y2 += ms[i]; n2++; } y2 /= Math.max(n2, 1);
+    let i1 = im; while (i1 > iy && ms[i1] > y1 + 0.1 * (y2 - y1)) i1--;
+    let i2 = im; while (i2 < nx - 1 && ms[i2] < y1 + 0.95 * (y2 - y1)) i2++;
+    const Fr1 = q / (y1 * Math.sqrt(g * y1)), Lr = (i2 - i1) * d1, LrT = 6 * (Fr1 - 1) * y1;
+    let ip = i1; for (let i = i1; i <= Math.min(nx - 1, i1 + 2 * (i2 - i1)); i++) if (sd[i] > sd[ip]) ip = i;
+    const etaT = 0.116 * Math.pow(Fr1 - 1, 1.235);
+    // what the fluctuation is made of: the toe's own movement (first column past halfway, each sample), and
+    // the surface at the peak split into slow (1 s running mean) and fast parts
+    const toes = hist.map(r => { let i = Math.round(0.5 / d1); while (i < nx - 1 && r[i] < 0.5 * (y1 + y2)) i++; return i * d1; });
+    const tm = toes.reduce((a, b) => a + b, 0) / toes.length, tsd = Math.sqrt(toes.reduce((a, b) => a + (b - tm) ** 2, 0) / toes.length);
+    const ser = hist.map(r => r[ip]), win = Math.round(1 / every), slow = ser.map((_, j) => { let t = 0, n = 0; for (let k = Math.max(0, j - win / 2); k < Math.min(ser.length, j + win / 2); k++) { t += ser[k]; n++; } return t / n; });
+    const sdOf = (a) => { const m = a.reduce((x, y) => x + y, 0) / a.length; return Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / a.length); };
+    const sdSlow = sdOf(slow), sdFast = sdOf(ser.map((v, j) => v - slow[j]));
+    let cross = 0; for (let j = 1; j < toes.length; j++) if ((toes[j] - tm) * (toes[j - 1] - tm) < 0) cross++;
+    console.log('  jump roller: y1 ' + (y1 * 1000).toFixed(1) + ' mm, y2 ' + (y2 * 1000).toFixed(1) + ' mm, Fr1 ' + Fr1.toFixed(2) + ', toe ' + (i1 * d1).toFixed(2) + ' m; roller length ' + Lr.toFixed(2) + ' m = ' + (Lr / y1).toFixed(1) + ' y1 (lab 6(Fr1-1) = ' + (LrT / y1).toFixed(1) + ' y1, ' + LrT.toFixed(2) + ' m)');
+    console.log('  surface fluctuation: peak ' + (sd[ip] / y1).toFixed(2) + ' y1 at ' + ((ip - i1) * d1 / Math.max(Lr, d1)).toFixed(2) + ' Lr past the toe (lab ' + etaT.toFixed(2) + ' y1, first half of the roller); 2 Lr on: ' + (sd[Math.min(nx - 1, i1 + 2 * (i2 - i1))] / y1).toFixed(2) + ' y1');
+    console.log('  toe movement: sd ' + (tsd * 100).toFixed(1) + ' cm = ' + (tsd / y1).toFixed(1) + ' y1 (lab amplitude about 0.11 Fr1 + 0.5 = ' + (0.11 * Fr1 + 0.5).toFixed(2) + ' y1, Wang & Chanson Eq. 5, Fr1 > 3.8), about ' + (cross / 2 / T).toFixed(2) + ' Hz; at the peak: slow part ' + (sdSlow / y1).toFixed(2) + ' y1, fast ' + (sdFast / y1).toFixed(2) + ' y1');
+    console.log('  air under the surface 4-7 m: ' + (100 * nAir / Math.max(nWet, 1)).toFixed(1) + '% of the cells, closed pockets ' + (100 * nCav / Math.max(nWet, 1)).toFixed(1) + '% (cell ' + (d1 * 1000).toFixed(0) + ' mm)');
+  }
+
   if (want('jump')) {
     const zb = 0.02, h1 = 0.04, q = 0.10;
     const Fr = q / (h1 * Math.sqrt(g * h1)), h2 = h1 / 2 * (Math.sqrt(1 + 8 * Fr * Fr) - 1);

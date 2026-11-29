@@ -1,7 +1,7 @@
 // Render a scene on the GPU (Dawn) to PNG frames and an MP4, for reviewing the look on real hardware.
 //   node dev/render_movie.js <scene: jump|block|waves|beach|sandbeach|hump> <out dir> [seconds] [fps]
 //   env: W (output width, default 1600; 3840 for 4K), DXF (factor on the cell size), PAGE=1 (step as the page does),
-//   WARM (s of spin-up, default 4), STREAK=<exposure s> (long exposure on), COMB=1|<x m> (smoke comb on, at x), SWITCH=<s> (change to the scene's second design at s: ghosts), WIRES=x1,x2 (bubble wires), LIGHT, GAIN (its tuning), PARTS=tracers|foam|none (draw one kind only, for tuning), FRAMES=a,b (stills only), CUT=0 (whole cells instead of cut cells), SED=1|<bed speed-up> (the moving bed on)
+//   LOOKFILE (JSON [old, new] swaps in model.js, for look studies), WARM (s of spin-up, default 4), STREAK=<exposure s> (long exposure on), COMB=1|<x m> (smoke comb on, at x), SWITCH=<s> (change to the scene's second design at s: ghosts), WIRES=x1,x2 (bubble wires), LIGHT, GAIN (its tuning), PARTS=tracers|foam|none (draw one kind only, for tuning), FRAMES=a,b (stills only), CUT=0 (whole cells instead of cut cells), SED=1|<bed speed-up> (the moving bed on)
 // Water and particles come from model.js's renderer (offscreen); solids and sediment are drawn on the
 // CPU the way the page draws them (black background, sand, grey solids), then ffmpeg makes the MP4.
 'use strict';
@@ -45,7 +45,12 @@ const SCENES = {
   if (process.env.VIEWJSON) fs.writeFileSync(process.env.VIEWJSON, JSON.stringify(Object.assign({ crests: S.crests || [] }, S.view)));
   const { create, globals } = await import('webgpu'); Object.assign(globalThis, globals);
   let M = null; globalThis.registerModel = (m) => { M = m; };
-  vm.runInThisContext(fs.readFileSync(path.join(__dirname, '..', 'model.js'), 'utf8'), { filename: 'model.js' });
+  // LOOKFILE: a JSON list of [old, new] text swaps applied to model.js before it runs (look studies:
+  // trying colours and line weights without touching the model); each old text must occur exactly once
+  let src = fs.readFileSync(path.join(__dirname, '..', 'model.js'), 'utf8');
+  if (process.env.LOOKFILE) for (const [a, b] of JSON.parse(fs.readFileSync(process.env.LOOKFILE, 'utf8'))) {
+    const n = src.split(a).length - 1; if (n !== 1) { console.log('LOOKFILE: ' + n + ' matches for ' + a); process.exit(1); } src = src.replace(a, b); }
+  vm.runInThisContext(src, { filename: 'model.js' });
   const res = await M.init({ gpu: create(['adapter=' + (process.env.FLUME_ADAPTER || '4070'), 'backend=' + (process.env.FLUME_BACKEND || 'vulkan')]) }); if (!res.ok) { console.log(res.reason); process.exit(1); }
   const sdx = S.dx * +(process.env.DXF || 1);     // DXF: a factor on the scene's cell size (0.5: cells half as big)
   const nx = Math.round(S.L / sdx), nz = Math.round(S.H / sdx), N = nx * nz, dx = sdx;

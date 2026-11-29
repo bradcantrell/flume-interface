@@ -36,6 +36,7 @@
   const CFL = 0.4;
   const NU_WATER = 1e-6;     // m2/s
   const CS_SMAG = 0.17;      // Smagorinsky constant
+  const CS_ROLL = 0.17;      // ... within two cells of air (stage 9: tuned against the jump roller)
   const POROUS_ALPHA = 1000, POROUS_BETA = 1.1;     // van Gent (1995) coefficients
   const GRAIN_D = [0.0002, 0.001, 0.01];            // m: fine sand, coarse sand, gravel (as the interface's GRAIN)
   const SED = { s: 2.65, porosity: 0.4, repose: 32, slope: 1.5 };   // quartz; angle of repose in degrees
@@ -1184,7 +1185,13 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
       let wcr = 0.5*(w[iu+N*k] + w[iu+N*(k+1u)]); let wcl = 0.5*(w[id+N*k] + w[id+N*(k+1u)]);
       let dudz = (ucu - ucd)/(f32(ku - kd)*dx + 1e-9); let dwdx = (wcr - wcl)/(f32(iu - id)*dx + 1e-9);
       let S = sqrt(2.0*dudx*dudx + 2.0*dwdz*dwdz + (dudz + dwdx)*(dudz + dwdx));
-      nt[c] = min(prm.cs*prm.cs*dx*dx*S, 0.2*dx*dx/prm.dt);`),
+      // a 2D roller keeps the eddy energy a 3D one sends down the cascade: within two cells of air (the
+      // roller, a breaking crest) the constant is CS_ROLL; beds and walls keep prm.cs (stage 9, 2026-11-29)
+      var cs = prm.cs; if (prm.cs > 0.0) { var nearAir = false;
+        for (var dk = -2; dk <= 2; dk++) { for (var di = -2; di <= 2; di++) { let ii = i32(i) + di; let kk = i32(k) + dk;
+          if (ii >= 0 && kk >= 0 && ii < i32(prm.nx) && kk < i32(prm.nz) && typ[u32(ii) + N*u32(kk)] == 2u) { nearAir = true; } } }
+        if (nearAir) { cs = CS_ROLL; } }
+      nt[c] = min(cs*cs*dx*dx*S, 0.2*dx*dx/prm.dt);`, 'override CS_ROLL: f32 = 0.17;\n'),
     wallUst: K([['u', 'f'], ['f', 'f'], ['solid', 'u'], ['ks', 'f'], ['eta', 'f'], ['usw', 'f'], ['w', 'f'], ['th', 'f']], `let i = c; if (i >= prm.nx) {return;}
       let N = prm.nx; let W = prm.nx + 1u; let dx = prm.dx;
       var kb = 0u; while (kb < prm.nz && solid[i + N*kb] != 0u) { kb++; }
@@ -1327,9 +1334,10 @@ fn surfAt(i:i32, k:i32) -> vec2f {
   // single cells for the first 16, then every second cell up to 64 (deep water changes colour slowly)
   for (var q = 0; q < 40; q++) {
     if (kk >= nz) { return vec2f(f32(nz)*V0.dx, 1.0); }
-    let c = u32(i + nx*kk); let ca = u32(i + nx*min(kk + 1, nz - 1));
-    // an air cell with water above it is a trapped pocket, not the surface: look past it
-    if (solid[c] == 0u && f[c] < 0.5 && (kk + 1 >= nz || f[ca] < 0.5 || solid[ca] != 0u)) { return vec2f((f32(kk) + clamp(f[c], 0.0, 0.5))*V0.dx, 1.0); }
+    let c = u32(i + nx*kk);
+    // any air counts as a local surface (skipping one-cell pockets but not two-cell ones made neighbouring
+    // columns under a broken roller alternate dark and light)
+    if (solid[c] == 0u && f[c] < 0.5) { return vec2f((f32(kk) + clamp(f[c], 0.0, 0.5))*V0.dx, 1.0); }
     kk += select(2, 1, q < 16);
   }
   return vec2f(0.0, 0.0);
@@ -1365,14 +1373,19 @@ fn smp(i:i32, k:i32) -> f32 {
   // depth under the surface measured locally: up from this row to the first air cell (at most 64
   // cells) in the two nearest columns, with that cell's fill as the fraction, blended across, so spray
   // or a broken surface above does not make the colour jump and there are no column stripes
-  let gxs = clamp(x / V0.dx - 0.5, 0.0, V0.nx - 1.0); let cs0 = i32(floor(gxs)); let cs1 = min(cs0 + 1, nx - 1);
-  let sf0 = surfAt(cs0, ck); let sf1 = surfAt(cs1, ck); let as_ = gxs - f32(cs0);
+  // four columns with tapering (cubic B-spline) weights: under a broken surface neighbouring columns
+  // disagree, and two columns left vertical bands in the shading
+  let gxs = clamp(x / V0.dx - 0.5, 0.0, V0.nx - 1.0); let cs0 = i32(floor(gxs)); let as_ = gxs - f32(cs0);
+  let wb = vec4f(pow(1.0 - as_, 3.0), 3.0*as_*as_*as_ - 6.0*as_*as_ + 4.0, -3.0*as_*as_*as_ + 3.0*as_*as_ + 3.0*as_ + 1.0, as_*as_*as_)/6.0;
+  var zsum = 0.0; var wsum = 0.0;
+  for (var q = 0; q < 4; q++) { let sf = surfAt(clamp(cs0 - 1 + q, 0, nx - 1), ck); if (sf.y > 0.5) { zsum += wb[q]*sf.x; wsum += wb[q]; } }
   var zs = max(e, z + 64.0*V0.dx);
-  if (sf0.y > 0.5 && sf1.y > 0.5) { zs = mix(sf0.x, sf1.x, as_); } else if (sf0.y > 0.5) { zs = sf0.x; } else if (sf1.y > 0.5) { zs = sf1.x; }
+  if (wsum > 0.0) { zs = zsum/wsum; }
   let d = max(zs - z, 0.0);
   let t = clamp(d / V0.depthRef, 0.0, 1.0);
-  // deep water dark navy, glowing brighter toward the surface (the cut face of a flume, lit from above)
-  var col = mix(vec3f(0.08, 0.40, 0.66), vec3f(0.01, 0.05, 0.14), pow(t, 0.6));
+  // cyanotype (Brad 2026-11-29, look study E): muted Prussian blue near the surface, almost black deep down
+  // (the cut face of a flume, lit from above)
+  var col = mix(vec3f(0.100, 0.220, 0.300), vec3f(0.010, 0.028, 0.045), pow(t, 0.60));
   if (V0.mode > 0.5) {
     let W = u32(nx + 1);
     let uc = 0.5*(u[u32(ci) + W*u32(ck)] + u[u32(ci) + 1u + W*u32(ck)]);
@@ -1389,8 +1402,8 @@ fn smp(i:i32, k:i32) -> f32 {
   col = mix(col, vec3f(1.0, 0.62, 0.14), clamp(dv*1.4, 0.0, 0.92));     // amber (pink is the section cut)
   // (foam is drawn by the particles; a per-cell tint here showed the grid as squares)
   // bright line along the free surface
-  let hl = 1.0 - clamp(abs(fv - 0.5) / (dfv*1.6), 0.0, 1.0);
-  col = mix(col, vec3f(0.80, 0.95, 1.0), hl*0.7);
+  let hl = 1.0 - clamp(abs(fv - 0.5) / (dfv*0.90), 0.0, 1.0);
+  col = mix(col, vec3f(0.700, 0.850, 0.900), hl*0.42);
   let a1 = select(0.0, alpha*0.90, inside);
   return vec4f(col*a1, a1);
 }
@@ -1416,7 +1429,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) col: vec4f, @location(1)
   let minLen = 1.5*V0.dpr;
   if (len < minLen) { d = vec2f(minLen, 0.0); tx = hx - minLen; ty = hy; len = minLen; }
   let dir = d/len; let nrm = vec2f(-dir.y, dir.x);
-  let hw = select(0.6, 0.9, foam)*V0.dpr;
+  let hw = select(0.6, 0.7, foam)*V0.dpr;
   let corners = array<vec2f, 6>(vec2f(0.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(0.0, -1.0), vec2f(1.0, 1.0), vec2f(0.0, 1.0));
   let cc = corners[vi];
   let p = mix(vec2f(tx, ty), vec2f(hx, hy), cc.x) + nrm*hw*cc.y;
@@ -1424,9 +1437,9 @@ struct VO { @builtin(position) pos: vec4f, @location(0) col: vec4f, @location(1)
   out.t = cc.x;
   if (!foam) {
     let sp = clamp(length(vec2f(vx, vz))/max(V0.umax, 0.05), 0.0, 1.0);
-    out.col = vec4f(mix(vec3f(0.20, 0.45, 0.80), vec3f(0.55, 0.80, 1.0), sp), 0.04 + 0.12*sp);   // a faint texture, not loops
+    out.col = vec4f(mix(vec3f(0.250, 0.400, 0.500), vec3f(0.600, 0.780, 0.850), sp), 0.040 + 0.110*sp);   // a faint texture, not loops
   } else {
-    out.col = vec4f(1.0, 1.0, 1.0, 0.9*clamp(1.0 - age/3.0, 0.0, 1.0));
+    out.col = vec4f(vec3f(0.960, 0.970, 0.980), 0.88*clamp(1.0 - age/3.0, 0.0, 1.0));   // drawn with max blending: dense foam shows as coverage, not a white wall
   }
   return out;
 }
@@ -1470,7 +1483,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let a = textureLoad(acc, vec2i(pos.xy), 0).r;
   let l = 1.0 - exp(-a*S.z);
-  let col = mix(vec3f(0.45, 0.72, 1.0), vec3f(0.95, 0.98, 1.0), l)*l*0.95;
+  let col = mix(vec3f(0.50, 0.68, 0.78), vec3f(0.94, 0.96, 0.97), l)*l*0.95;   // cyanotype tint
   return vec4f(col, l*0.95);
 }`;
 
@@ -1792,7 +1805,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       surface: D('surface', P0, [B.f, B.solid, B.eta, B.lam, B.th], nx), tick: D('tick', P0, [B.tb, B.eta], 1),
       colQ: D('colQ', P0, [B.u, B.f, B.solid, B.eta, B.egl, B.AU, B.th], nx),
       speed: D('speed', P0, [B.u, B.w, B.typ, B.tmp], N),
-      nut: D('nut', P0, [B.u, B.w, B.typ, B.nt], N),
+      nut: D('nut', P0, [B.u, B.w, B.typ, B.nt], N, { CS_ROLL: M.csRoll || CS_ROLL }),
       wallUst: D('wallUst', P0, [B.u, B.f, B.solid, B.ks, B.eta, B.usw, B.w, B.th], nx), diffU: D('diffU', P0, [B.u, B.typ, B.nt, B.u2, B.usw, B.AU, B.AW, B.th], NU, { KPAR: M.kpar != null ? M.kpar : KPAR_DEFAULT }), diffW: D('diffW', P0, [B.w, B.typ, B.nt, B.w2, B.AW, B.AU, B.th], NW),
       dragU: D('dragU', P0, [B.u, B.solid, B.dgX, B.ks, B.BU, B.pf, B.th, B.geo], NU), dragW: D('dragW', P0, [B.w, B.solid, B.dgZ, B.ks, B.BW, B.th, B.geo], NW),
       redVol: D('red', P0, [B.tmp, B.part], N, { OP: 0 }, 256), finVol: D('fin', P0, [B.part, B.scal], 256, { SLOT: 6, OP: 0 }, 256),
@@ -1934,7 +1947,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     const sponge = river || p.farEnd === 'wall' ? 0 : Math.min(Math.max(wl, 0.15 * L), 0.4 * L);
     const P = { nx: g.nx, nz: g.nz, dx: g.dx, dt: M.dt, g: G, mode: river ? 0 : 1,
       uin: river ? p.q / (hin - zIn) : 0, hin, uout: river ? p.q / Math.max(hout - zOut, g.dx) : 0, hout, S, om, sx0: L - sponge, srate: 40 / Math.max(p.T, 0.5),
-      zin: zIn, zout: zOut, q: river ? p.q : 0, nu: NU_WATER, cs: M.turbulence === false ? 0 : CS_SMAG,
+      zin: zIn, zout: zOut, q: river ? p.q : 0, nu: NU_WATER, cs: M.turbulence === false ? 0 : (M.csSmag || CS_SMAG),
       amp: river ? 0 : 0.5 * (p.H || 0), absorb: !river && p.absorb !== false && p.absorb !== 0 ? 1 : 0 };
     M.P = P;
     if (M.ok && M.S) {
@@ -2335,7 +2348,13 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
         fragment: { module: mp, entryPoint: 'fs', targets: [{ format: M.format, blend: { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } } }] },
         primitive: { topology: 'triangle-list' } });
       const pbg = M.device.createBindGroup({ layout: pp.getBindGroupLayout(0), entries: [U, B.P].map((b, j) => ({ binding: j, resource: { buffer: b } })) });
-      M.render_ = { p, U, bg, pp, pbg };
+      // foam takes the brighter of itself and what is under it instead of adding up: many overlapping
+      // strokes made a solid white wall on a breaking face; now density shows as coverage (2026-11-29)
+      const ppMax = M.device.createRenderPipeline({ layout: 'auto', vertex: { module: mp, entryPoint: 'vs' },
+        fragment: { module: mp, entryPoint: 'fs', targets: [{ format: M.format, blend: { color: { srcFactor: 'one', dstFactor: 'one', operation: 'max' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'max' } } }] },
+        primitive: { topology: 'triangle-list' } });
+      const pbgMax = M.device.createBindGroup({ layout: ppMax.getBindGroupLayout(0), entries: [U, B.P].map((b, j) => ({ binding: j, resource: { buffer: b } })) });
+      M.render_ = { p, U, bg, pp, pbg, ppMax, pbgMax };
     }
     const g = M.grid, r = view.dpr || 1;
     const v = new Float32Array([view.x0, view.z0, view.s * r, view.ve, view.cw * r, view.ch * r, g.dx, g.nx * g.dx, g.nx, g.nz, M.colorMode,
@@ -2374,7 +2393,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     if (M.particles !== false) {
       // with the exposure on, its flakes replace the tracers; foam stays
       const k = exp ? 'foam' : M.drawKinds;
-      pass.setPipeline(M.render_.pp); pass.setBindGroup(0, M.render_.pbg); pass.draw(6, k === 'tracers' ? M.S.nT : k === 'foam' ? M.S.nF : M.S.nT + M.S.nF, 0, k === 'foam' ? M.S.nT : 0);
+      if (k !== 'foam') { pass.setPipeline(M.render_.pp); pass.setBindGroup(0, M.render_.pbg); pass.draw(6, M.S.nT, 0, 0); }
+      if (k !== 'tracers') { pass.setPipeline(M.render_.ppMax); pass.setBindGroup(0, M.render_.pbgMax); pass.draw(6, M.S.nF, 0, M.S.nT); }
     }
     pass.end();
     M.device.queue.submit([enc.finish()]);
