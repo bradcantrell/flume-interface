@@ -204,7 +204,7 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
       // (taken from the same column average the mark is drawn from, so a jump still drifting is seen once)
       const Hc = M.colHost, depC = (x) => Hc.eta[Math.round(x / d1)] - zb, xsC = []; for (let x = 0.5; x < 7.5; x += 0.02) xsC.push(x);
       const jStart = xsC.find((x) => depC(x) > 1.2 * before && depC(x + 0.3) > depC(x)), jEnd = jStart != null ? xsC.find((x) => x > jStart && depC(x) > 0.9 * after) : NaN;
-      looks.push({ ok: !!(mk && dE > lo && dE < hi && mk.x1 > jStart - 0.15 && mk.x0 < jEnd + 0.15 && mk.x1 - mk.x0 < 2.0),
+      looks.push({ ok: !!(mk && dE > lo && dE < hi && mk.x1 > jStart - 0.15 && mk.x0 < jEnd + 0.15 && mk.x1 - mk.x0 < 2.5),   // at Froude 2.6 to 3 the jump oscillates: its roller and the waves it sends on can span 2 to 2.5 m
         text: (dE * 1000).toFixed(1) + ' mm over ' + (mk ? mk.x0.toFixed(2) + '-' + mk.x1.toFixed(2) + ' m' : '-') + ' (jump ' + (jStart || 0).toFixed(2) + '-' + (jEnd || 0).toFixed(2) + ' m)' });
     }
     check('measured section: the energy loss marked at the jump lies between the two textbook estimates (within 10%), on the jump (in two of three looks)', looks.filter(l => l.ok).length >= 2,
