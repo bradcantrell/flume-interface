@@ -1,6 +1,7 @@
 // Render a scene on the GPU (Dawn) to PNG frames and an MP4, for reviewing the look on real hardware.
 //   node dev/render_movie.js <scene: jump|block|waves|beach|sandbeach|hump> <out dir> [seconds] [fps]
-//   env: WARM (s of spin-up, default 4), STREAK=<exposure s> (long exposure on), COMB=1|<x m> (smoke comb on, at x), SWITCH=<s> (change to the scene's second design at s: ghosts), WIRES=x1,x2 (bubble wires), LIGHT, GAIN (its tuning), PARTS=tracers|foam|none (draw one kind only, for tuning), FRAMES=a,b (stills only), CUT=0 (whole cells instead of cut cells), SED=1|<bed speed-up> (the moving bed on)
+//   env: W (output width, default 1600; 3840 for 4K), DXF (factor on the cell size), PAGE=1 (step as the page does),
+//   WARM (s of spin-up, default 4), STREAK=<exposure s> (long exposure on), COMB=1|<x m> (smoke comb on, at x), SWITCH=<s> (change to the scene's second design at s: ghosts), WIRES=x1,x2 (bubble wires), LIGHT, GAIN (its tuning), PARTS=tracers|foam|none (draw one kind only, for tuning), FRAMES=a,b (stills only), CUT=0 (whole cells instead of cut cells), SED=1|<bed speed-up> (the moving bed on)
 // Water and particles come from model.js's renderer (offscreen); solids and sediment are drawn on the
 // CPU the way the page draws them (black background, sand, grey solids), then ffmpeg makes the MP4.
 'use strict';
@@ -45,8 +46,9 @@ const SCENES = {
   const { create, globals } = await import('webgpu'); Object.assign(globalThis, globals);
   let M = null; globalThis.registerModel = (m) => { M = m; };
   vm.runInThisContext(fs.readFileSync(path.join(__dirname, '..', 'model.js'), 'utf8'), { filename: 'model.js' });
-  const res = await M.init({ gpu: create(['adapter=' + (process.env.FLUME_ADAPTER || '4070'), 'backend=vulkan']) }); if (!res.ok) { console.log(res.reason); process.exit(1); }
-  const nx = Math.round(S.L / S.dx), nz = Math.round(S.H / S.dx), N = nx * nz, dx = S.dx;
+  const res = await M.init({ gpu: create(['adapter=' + (process.env.FLUME_ADAPTER || '4070'), 'backend=' + (process.env.FLUME_BACKEND || 'vulkan')]) }); if (!res.ok) { console.log(res.reason); process.exit(1); }
+  const sdx = S.dx * +(process.env.DXF || 1);     // DXF: a factor on the scene's cell size (0.5: cells half as big)
+  const nx = Math.round(S.L / sdx), nz = Math.round(S.H / sdx), N = nx * nz, dx = sdx;
   const r = { nx, nz, dx, mat: new Uint8Array(N), p1: new Float32Array(N), p2: new Float32Array(N), p3: new Float32Array(N), p4: new Float32Array(N), cls: new Uint8Array(N), frac: new Float32Array(N) };
   // material by the cell centre, coverage of every cell by 8x8 samples (as the page's painter: smooth
   // outlines, and the fractions the model cuts its cells by); CUT=0 keeps whole cells, for comparison
@@ -57,14 +59,17 @@ const SCENES = {
   } };
   cover(S.paint, r);
   if (process.env.CUT === '0') M.cutCells = false;
+  if (process.env.BUB === '1') M.bubbles = true;   // closed air pockets rise out as bubbles (off by default)
   M.setScale('lab'); Object.assign(M.p, S.p);
   if (process.env.SED) { M.p.sediment = process.env.SED !== '0'; if (+process.env.SED > 1) M.p.morfac = +process.env.SED; }   // the moving bed on (SED=1), or on with this bed speed-up
   M.setGrid({ nx, nz, dx }, r); M.reset();
-  const W = 1600, H = +(process.env.H || S.view.H || 480), v = S.view, sc = W / v.L, view = { x0: v.x0, z0: v.z0, s: sc, ve: v.ve, cw: W, ch: H, dpr: 1 };
+  // W: output width (1600 by default; 3840 for 4K), the height and line weights scale with it
+  const W = +(process.env.W || 1600), up = W / 1600, H = Math.round(up * +(process.env.H || S.view.H || 480)), v = S.view, sc = W / v.L, view = { x0: v.x0, z0: v.z0, s: sc / up, ve: v.ve, cw: W / up, ch: H / up, dpr: up };   // the renderer takes CSS pixels and multiplies by dpr
+  const lw = Math.max(1, Math.round(up));      // the cut line's half width in pixels
   // the section cut, as the page draws it: nothing inside solids and sediment (black), a pink line on
   // their edge; a ghost (an earlier design's cut, after SWITCH) as a fainter dashed pink line
   const maskOf = (paint) => { const m = new Uint8Array(W * H); for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) m[px + W * py] = paint(v.x0 + (px + 0.5) / sc, v.z0 + (H - py - 0.5) / (sc * v.ve)) ? 1 : 0; return m; };
-  const edgeOf = (m, px, py) => { const me = m[px + W * py]; for (let dy = -1; dy <= 1; dy++) for (let dx2 = -1; dx2 <= 1; dx2++) { const qx = px + dx2, qy = py + dy; if (qx >= 0 && qy >= 0 && qx < W && qy < H && m[qx + W * qy] !== me) return true; } return false; };
+  const edgeOf = (m, px, py) => { const me = m[px + W * py]; for (let dy = -lw; dy <= lw; dy++) for (let dx2 = -lw; dx2 <= lw; dx2++) { const qx = px + dx2, qy = py + dy; if (qx >= 0 && qy >= 0 && qx < W && qy < H && m[qx + W * qy] !== me) return true; } return false; };
   let inS = maskOf(S.paint), ghostMask = null;
   const mat = new Uint8ClampedArray(W * H * 4);
   const drawMat = () => {
@@ -87,7 +92,8 @@ const SCENES = {
   if (process.env.COMB) { M.comb.on = true; if (process.env.COMB !== '1') M.setComb(+process.env.COMB); }
   if (process.env.STREAK) { M.streak = true; M.exposure = +process.env.STREAK; if (process.env.LIGHT) M.expLight = +process.env.LIGHT; if (process.env.GAIN) M.expGain = +process.env.GAIN; }
   else if (parts) M.drawKinds = parts;
-  const dt = 0.4 * dx / 1.5, perFrame = 1 / fps, warm = +(process.env.WARM || 4);
+  const dt = 0.4 * dx / 1.5, perFrame = 1 / fps, warm = +(process.env.WARM || 4), pageStep = process.env.PAGE === '1';
+  if (pageStep) M.settle = 10;
   let frame = 0;
   for (let t = -warm; t < secs; t += perFrame) {
     if (process.env.SWITCH && S.paint2 && !switched && t >= +process.env.SWITCH) {
@@ -98,9 +104,15 @@ const SCENES = {
       M.setRaster(r2); inS = maskOf(S.paint2); drawMat();
       if (S.crests2) S.view.crests = S.crests2;
     }
-    const n = Math.max(1, Math.round(perFrame / dt));
-    await M.debug.steps(n, dt);
-    M.stepParticles(n * dt);                     // the particles move by this frame's model time
+    if (pageStep) {
+      // PAGE=1: stepped as the page steps (every-frame time step from the fastest water; breaking and
+      // impact jets outrun a fixed step), M.frame moving the particles; until the model reaches t
+      let guard = 0; while (M.t < (t + warm + perFrame) - 1e-9 && guard++ < 400) { M.frame(perFrame, true); await M.device.queue.onSubmittedWorkDone(); await new Promise(res => setTimeout(res, 1)); }
+    } else {
+      const n = Math.max(1, Math.round(perFrame / dt));
+      await M.debug.steps(n, dt);
+      M.stepParticles(n * dt);                     // the particles move by this frame's model time
+    }
     if (t < 0) { if (process.env.SECTION && frame % 1 === 0) await M.debug.readColumns(); continue; }
     const skip = process.env.FRAMES && !process.env.FRAMES.split(',').includes(String(frame));
     if (skip && !M.streak) { frame++; continue; }

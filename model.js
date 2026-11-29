@@ -21,6 +21,10 @@
   // depth-scale mixing in river flow (audit C1): K(z) = KPAR kappa u* z (1 - z/h), shielded where the flow
   // resolves its own eddies; KPAR scales it (tuned against Keulegan's law)
   const KPAR_DEFAULT = 1.0;
+  // column-and-row sweep pairs that find air open to the sky (see skyInit)
+  const SKY_SWEEPS = 4;
+  // the bubble pass (see skyInit) runs every BUB_EVERY steps, with that many steps' worth of rise
+  const BUB_EVERY = 8;
   // momentum near the surface (audit I1): flux form all the way to the surface, less u div(u), instead of
   // the semi-Lagrangian band where any air is in the stencil; M.fluxSurf / M.divc switch it for tests
   // velocity just above the surface: continue the profile linearly from the two faces below (M.exlin 0: the average)
@@ -305,6 +309,35 @@ fn cut(s:f32) -> f32 { return select(1.0 + s, s, s > 0.0); }
     apW: K([['AW', 'f'], ['BW', 'f'], ['CW', 'f']], `if (c >= prm.nx*(prm.nz+1u)) {return;} CW[c] = AW[c]*BW[c];`),
     classify: K([['lam', 'f'], ['solid', 'u'], ['typ', 'u']], `if (c >= prm.nx*prm.nz) {return;}
       if (solid[c] != 0u) { typ[c] = 0u; } else if (lam[c] > 0.5) { typ[c] = 1u; } else { typ[c] = 2u; }`),
+    // Voids become bubbles (audit stage 8; run every BUB_EVERY steps, as the sweeps are serial loops). Air that cannot reach the top of the flume through other air
+    // is a pocket closed inside the water. Left alone it sits at p = 0 and the water falls into it like
+    // a collapsing cavity (the 15-30 m/s jets of a dam break, research/fix-stage7). Here it rises out as
+    // a bubble would: in each column the lowest closed air cell fills with water at BUB_RISE / dx per
+    // second, and the same volume comes off the top of that column's water, so the volume is kept and
+    // a pocket H tall is gone in about H / BUB_RISE. Air open to the sky (a breaker's tube) is left.
+    // Reach is found by sweeps: down and up each column, left and right along each row, repeated; the
+    // flag only goes 0 -> 1, so threads may read their neighbours' flags while they change.
+    skyInit: K([['typ', 'u'], ['sky', 'u']], `if (c >= prm.nx*prm.nz) {return;}
+      sky[c] = select(0u, 1u, typ[c] == 2u && c / prm.nx == prm.nz - 1u);`),
+    skyCol: K([['typ', 'u'], ['sky', 'u']], `let i = c; if (i >= prm.nx) {return;} let N = prm.nx;
+      for (var k = i32(prm.nz) - 2; k >= 0; k--) { let a = i + N*u32(k); if (sky[a] == 0u && typ[a] == 2u && sky[a + N] == 1u) { sky[a] = 1u; } }
+      for (var k = 1u; k < prm.nz; k++) { let a = i + N*k; if (sky[a] == 0u && typ[a] == 2u && sky[a - N] == 1u) { sky[a] = 1u; } }`),
+    skyRow: K([['typ', 'u'], ['sky', 'u']], `let k = c; if (k >= prm.nz) {return;} let r = prm.nx*k;
+      for (var i = 1u; i < prm.nx; i++) { let a = r + i; if (sky[a] == 0u && typ[a] == 2u && sky[a - 1u] == 1u) { sky[a] = 1u; } }
+      for (var i = i32(prm.nx) - 2; i >= 0; i--) { let a = r + u32(i); if (sky[a] == 0u && typ[a] == 2u && sky[a + 1u] == 1u) { sky[a] = 1u; } }`),
+    bubRise: K([['typ', 'u'], ['sky', 'u'], ['f', 'f'], ['th', 'f'], ['solid', 'u'], ['eta', 'f']], `let i = c; if (i >= prm.nx) {return;} let N = prm.nx;
+      var kf = -1; for (var k = 0u; k < prm.nz; k++) { let a = i + N*k; if (typ[a] == 2u && sky[a] == 0u && th[a] > 0.0) { kf = i32(k); break; } }
+      if (kf < 0) { return; }
+      let cf = i + N*u32(kf); let tf = th[cf];
+      var add = min((1.0 - f[cf])*tf, BE*prm.dt*BUB_RISE/prm.dx*tf); if (add <= 0.0) { return; }
+      // take the same volume off the top of the column's connected water (not spray above it), from the
+      // top down, above the filled cell
+      let e = eta[i]; if (e <= 0.0) { return; }
+      var rem = add; var k = min(i32(floor(e/prm.dx)), i32(prm.nz) - 1);
+      while (k > kf && rem > 0.0) { let a = i + N*u32(k);
+        if (solid[a] == 0u && !(typ[a] == 2u && sky[a] == 0u)) { let t = th[a]; let take = min(f[a]*t, rem); if (take > 0.0) { f[a] -= take/t; rem -= take; } }
+        k--; }
+      f[cf] += (add - rem)/tf;`, 'const BUB_RISE: f32 = 0.25;\noverride BE: f32 = 8.0;   // steps between bubble passes\n'),
     clearSolid: K([['f', 'f'], ['solid', 'u']], `if (c >= prm.nx*prm.nz) {return;} if (solid[c] != 0u) { f[c] = 0.0; }`),
     validU: K([['typ', 'u'], ['uv', 'u']], `let W = prm.nx+1u; if (c >= W*prm.nz) {return;} let i = c % W; let k = c / W;
       var l = 0u; var r = 0u; if (i > 0u) { l = typ[i-1u+prm.nx*k]; } if (i < prm.nx) { r = typ[i+prm.nx*k]; }
@@ -739,32 +772,37 @@ fn face(cuu:f32, cu:f32, cd:f32) -> f32 { return cu + 0.5*vl(cu - cuu, cd - cu);
       for (var k = k0; k < k1; k++) { pf[i + N*k] = select(0.0, 1.0, (f32(k) + 0.5)*dx < top); }`),
     // dye: a passive tracer released by the dye tool, carried by the flow (van Leer upwind, the same
     // flux form as the suspended load) with a little diffusion; nothing crosses into air or solids
-    dyeAdv: K([['u', 'f'], ['w', 'f'], ['typ', 'u'], ['cs', 'f'], ['co', 'f'], ['cg', 'f']], `if (c >= prm.nx*prm.nz) {return;}
+    dyeAdv: K([['u', 'f'], ['w', 'f'], ['typ', 'u'], ['cs', 'f'], ['co', 'f'], ['cg', 'f'], ['nt', 'f']], `if (c >= prm.nx*prm.nz) {return;}
       let N = prm.nx; let W = prm.nx + 1u; let i = c % N; let k = c / N; let dx = prm.dx; let q = 0u;
       if (typ[c] != 1u) { co[c] = cs[c]*select(1.0, 0.0, typ[c] == 0u); return; }
-      let C = cs[c]; let Kd = 2e-4*dx/0.01;
+      let C = cs[c];
       let aW = cg[4u*c]; let aS = cg[4u*c+1u]; let aE = cg[4u*c+3u]; var aN = 0.0; if (k + 1u < prm.nz) { aN = cg[4u*(c+N)+1u]; } let to = cg[4u*c+2u];
       var fe = 0.0;
       if (i + 1u < N) { let cn = c + 1u; if (typ[cn] == 1u) { let ue = u[i+1u+W*k];
         let ce = select(face(cv(i32(i)+2, i32(k), q, cs[cn]), cs[cn], C), face(cv(i32(i)-1, i32(k), q, C), C, cs[cn]), ue > 0.0);
-        fe = ue*ce - Kd*(cs[cn] - C)/dx; } }
+        fe = ue*ce - kd(c, cn)*(cs[cn] - C)/dx; } }
       else { fe = max(u[i+1u+W*k], 0.0)*C; }
       var fw = 0.0;
       if (i > 0u) { let cn = c - 1u; if (typ[cn] == 1u) { let uw = u[i+W*k];
         let cw = select(face(cv(i32(i)+1, i32(k), q, C), C, cs[cn]), face(cv(i32(i)-2, i32(k), q, cs[cn]), cs[cn], C), uw > 0.0);
-        fw = uw*cw - Kd*(C - cs[cn])/dx; } }
+        fw = uw*cw - kd(c, cn)*(C - cs[cn])/dx; } }
       else { fw = min(u[i+W*k], 0.0)*C; }
       var fN = 0.0;
       if (k + 1u < prm.nz) { let cn = c + N; if (typ[cn] == 1u) { let wn = w[i+N*(k+1u)];
         let cf = select(face(cv(i32(i), i32(k)+2, q, cs[cn]), cs[cn], C), face(cv(i32(i), i32(k)-1, q, C), C, cs[cn]), wn > 0.0);
-        fN = wn*cf - Kd*(cs[cn] - C)/dx; } }
+        fN = wn*cf - kd(c, cn)*(cs[cn] - C)/dx; } }
       var fS = 0.0;
       if (k > 0u) { let cn = c - N; if (typ[cn] == 1u) { let wsf = w[i+N*k];
         let cf = select(face(cv(i32(i), i32(k)+1, q, C), C, cs[cn]), face(cv(i32(i), i32(k)-2, q, cs[cn]), cs[cn], C), wsf > 0.0);
-        fS = wsf*cf - Kd*(C - cs[cn])/dx; } }
+        fS = wsf*cf - kd(c, cn)*(C - cs[cn])/dx; } }
       co[c] = clamp(C - prm.dt/dx*(aE*fe - aW*fw + aN*fN - aS*fS)/to, 0.0, 1.0);`, MM + `fn cv(i:i32, k:i32, q:u32, fb:f32) -> f32 { if (i < 0 || k < 0 || i >= i32(prm.nx) || k >= i32(prm.nz)) { return fb; } let c = u32(i) + prm.nx*u32(k); if (typ[c] != 1u) { return fb; } return cs[c]; }
 fn vl(a:f32, b:f32) -> f32 { if (a*b <= 0.0) { return 0.0; } return 2.0*a*b/(a + b); }
 fn face(cuu:f32, cu:f32, cd:f32) -> f32 { return cu + 0.5*vl(cu - cuu, cd - cu); }
+// dye spreads with the turbulence (audit stage 8): eddy viscosity over a turbulent Schmidt number of
+// 0.7 plus a small floor, so filaments stay thin in calm flow and bloom in a roller (it was a fixed
+// 2e-4 m2/s everywhere); held under the explicit limit
+fn kd(a:u32, b:u32) -> f32 { return min(0.5*(nt[a] + nt[b])/0.7 + DYE_K0, 0.2*prm.dx*prm.dx/prm.dt); }
+const DYE_K0: f32 = 2e-5;
 `),
     // inject dye in a disc (x, z, r, amount) from the DI uniform
     dyeInject: K([['f', 'f'], ['solid', 'u'], ['dye', 'f'], ['DI', 'U']], `if (c >= prm.nx*prm.nz) {return;}
@@ -778,7 +816,7 @@ fn face(cuu:f32, cu:f32, cd:f32) -> f32 { return cu + 0.5*vl(cu - cuu, cd - cu);
     // Foam (kind 1) is born where the water is torn up (strong shear, or water thrown upward at the
     // surface); in the air it flies ballistically, in the water it rides the flow, rises, and fades.
     // PU: 0 dt (s of model time this frame), 1 time, 2 frame, 3 tracers, 4 foam, 5 still depth, 6 -, 7 -
-    partStep: K([['u', 'f'], ['w', 'f'], ['f', 'f'], ['solid', 'u'], ['eta', 'f'], ['PT', 'f'], ['PU', 'U']], `let nT = u32(spv(3u)); let nF = u32(spv(4u)); if (c >= nT + nF) {return;}
+    partStep: K([['u', 'f'], ['w', 'f'], ['f', 'f'], ['solid', 'u'], ['eta', 'f'], ['PT', 'f'], ['nt', 'f'], ['PU', 'U']], `let nT = u32(spv(3u)); let nF = u32(spv(4u)); if (c >= nT + nF) {return;}
       let dt = spv(0u); let o = 8u*c; let kind = select(0u, 1u, c >= nT);
       var x = PT[o]; var z = PT[o+1u]; var vx = PT[o+4u]; var vz = PT[o+5u]; var age = PT[o+6u];
       let px0 = x; let pz0 = z; var fresh = false;      // where it was; fresh = born this step (no line drawn)
@@ -820,15 +858,18 @@ fn face(cuu:f32, cu:f32, cd:f32) -> f32 { return cu + 0.5*vl(cu - cuu, cd - cu);
               var kd = u32(clamp(e/prm.dx, 0.0, f32(prm.nz) - 1.0)); while (kd > 0u && solid[i + prm.nx*kd] == 0u) { kd--; }
               let hl = max(e - f32(kd + 1u)*prm.dx, 2.0*prm.dx);
               let tsc = sqrt(prm.g/hl);
-              // torn-up water: shear well above what the mean flow alone gives (|u|/h), so a smooth fast
-              // jet makes none but the eddies of a jump roller or a breaking crest do; only in the upper
-              // part of the water, where air gets in
+              // torn-up water (audit stage 8): births in proportion to the turbulent dissipation
+              // eps = nu_t S^2, scaled by the flow's own (u^2 + g h)^1.5 / h, so foam marks where the energy
+              // line drops: a jump roller or a breaking crest, not a smooth river, nor a fast thin jet whose
+              // bed friction dissipates without tearing the surface; only in the upper part of the water,
+              // where air gets in
               let near = smoothstep(0.55, 0.8, (zb - f32(kd + 1u)*prm.dx)/hl);
-              var m = near*smoothstep(2.5, 5.0, sh/(length(v)/hl + 0.3*tsc));
-              let up = smoothstep(0.08, 0.25, v.y/sqrt(prm.g*hl));
-              let im = max(i, 1u) - 1u; let ip = min(i + 1u, prm.nx - 1u);
-              let slope = select(0.0, abs(eta[ip] - eta[im])/(f32(ip - im)*prm.dx), eta[im] > 0.0 && eta[ip] > 0.0);
-              if (atSurf) { m = max(m, max(up, smoothstep(0.25, 0.7, slope))); }
+              let eps = nt[cb]*sh*sh; let ke = dot(v, v) + prm.g*hl;
+              var m = near*min(eps*hl/(FOAM_EPS*ke*sqrt(ke)), 1.0);
+              // and spray: water thrown upward at the surface, faster than a rising crest moves (a crest over
+              // a reef rises at about 0.15 sqrt(g h) and stays clear until it breaks; a splash runs near 1)
+              let up = smoothstep(0.25, 0.5, v.y/sqrt(prm.g*hl));
+              if (atSurf) { m = max(m, up); }
               // born at a rate, not per frame: 1 - exp(-m dt / tau), tau = 1/60 s keeps the look at 60 frames a second
               if (rnd(&sd) < 1.0 - exp(-m*dt*60.0/f32(tries))) {
                 x = xb; z = zb; age = 0.0; vx = v.x; vz = v.y;
@@ -847,7 +888,9 @@ fn face(cuu:f32, cu:f32, cd:f32) -> f32 { return cu + 0.5*vl(cu - cuu, cd - cu);
         }
       }
       PT[o] = x; PT[o+1u] = z; PT[o+2u] = select(px0, x, fresh); PT[o+3u] = select(pz0, z, fresh); PT[o+4u] = vx; PT[o+5u] = vz; PT[o+6u] = age; PT[o+7u] = f32(kind);`,
-      SAMPLE + `fn rnd(s: ptr<function, u32>) -> f32 { *s = *s*747796405u + 2891336453u; var r = ((*s >> ((*s >> 28u) + 4u)) ^ *s)*277803737u; r = (r >> 22u) ^ r; return f32(r)/4294967295.0; }
+      SAMPLE + `// dissipation (over (u^2 + g h)^1.5 / h) at which a foam try always succeeds
+const FOAM_EPS: f32 = 0.05;
+fn rnd(s: ptr<function, u32>) -> f32 { *s = *s*747796405u + 2891336453u; var r = ((*s >> ((*s >> 28u) + 4u)) ^ *s)*277803737u; r = (r >> 22u) ^ r; return f32(r)/4294967295.0; }
 fn cellOf(x:f32, z:f32) -> u32 { let i = u32(clamp(x/prm.dx, 0.0, f32(prm.nx) - 1.0)); let k = u32(clamp(z/prm.dx, 0.0, f32(prm.nz) - 1.0)); return i + prm.nx*k; }
 fn fAt2(x:f32, z:f32) -> f32 { return f[cellOf(x, z)]; }
 fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
@@ -1121,10 +1164,15 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
     // per column, for the measured section: discharge q (m2/s), water depth h (water volume per unit
     // width, so air pockets and overhangs count right) and the surface eta
     colQ: K([['u', 'f'], ['f', 'f'], ['solid', 'u'], ['eta', 'f'], ['egl', 'f'], ['AU', 'f'], ['th', 'f']], `if (c >= prm.nx) {return;} let i = c; let N = prm.nx; let W = prm.nx + 1u;
-      var q = 0.0; var h = 0.0;
+      var q = 0.0; var h = 0.0; var q3 = 0.0;
       for (var k = 0u; k < prm.nz; k++) { let cl = i + N*k; if (solid[cl] != 0u) { continue; } let fw = clamp(f[cl], 0.0, 1.0);
-        q += 0.5*(AU[i + W*k]*u[i + W*k] + AU[i + 1u + W*k]*u[i + 1u + W*k])*fw*prm.dx; h += fw*th[cl]*prm.dx; }
-      egl[3u*i] = q; egl[3u*i + 1u] = h; egl[3u*i + 2u] = eta[i];`),
+        let uc = 0.5*(AU[i + W*k]*u[i + W*k] + AU[i + 1u + W*k]*u[i + 1u + W*k]);
+        q += uc*fw*prm.dx; h += fw*th[cl]*prm.dx; q3 += uc*uc*uc*fw*prm.dx; }
+      egl[3u*i] = q; egl[3u*i + 1u] = h; egl[3u*i + 2u] = eta[i];
+      // the kinetic-energy coefficient alpha = h^2 int u^3 dz / (int u dz)^3 (1 for a uniform profile),
+      // after the three values per column
+      var al = 1.0; if (abs(q) > 1e-5 && h > 0.0) { al = clamp(h*h*q3/(q*q*q), 1.0, 2.5); }
+      egl[3u*prm.nx + i] = al;`),
     // Smagorinsky eddy viscosity per wet cell, capped for explicit stability
     nut: K([['u', 'f'], ['w', 'f'], ['typ', 'u'], ['nt', 'f']], `if (c >= prm.nx*prm.nz) {return;} let i = c % prm.nx; let k = c / prm.nx; let W = prm.nx+1u; let N = prm.nx;
       if (typ[c] != 1u) { nt[c] = 0.0; return; }
@@ -1655,11 +1703,11 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     if (M.S) for (const b of M.S.all) b.destroy();
     const { nx, nz } = grid, N = nx * nz, NU = (nx + 1) * nz, NW = nx * (nz + 1);
     const B = {
-      f: buf(N), f0: buf(N), solid: buf(N), typ: buf(N),
+      f: buf(N), f0: buf(N), solid: buf(N), typ: buf(N), sky: buf(N),
       u: buf(NU), u2: buf(NU), uvA: buf(NU), uvB: buf(NU), w: buf(NW), w2: buf(NW), wvA: buf(NW), wvB: buf(NW),
       flx: buf(Math.max(NU, NW)), p: buf(N), r: buf(N), z: buf(N), s: buf(N), q: buf(N), tmp: buf(N), nt: buf(N), dgX: buf(2 * N), dgZ: buf(2 * N), ks: buf(N), BU: buf(NU), BW: buf(NW), uM: buf(NU), wM: buf(NW),
       bed: buf(3 * nx), cell: buf(4 * N), colx: buf(6 * nx), qc: buf(3 * nx), qb: buf(3 * (nx + 1)), ust: buf(nx), ustK: buf(nx), usw: buf(3 * nx), pl: buf(5 * nx), pf: buf(N), po: buf(2 * nx), dye: buf(N), dye2: buf(N), P: buf(8 * (Math.max(3000, Math.min(20000, Math.round(N / 10))) + 16000)), PS: buf(8 * Math.max(20000, Math.min(150000, Math.round(N * 0.6)))), CB: buf(4 * COMB.S * COMB.M), WB: buf(4 * WIRE.W * WIRE.R * WIRE.K), cs: buf(3 * N), cs2: buf(3 * N),
-      part: buf(Math.ceil(N / 256) + 1), scal: buf(8), tb: buf(4), eta: buf(2 * nx), egl: buf(3 * nx),     // eta: the surface per column, then (for susAdv) the smoothed u* per column
+      part: buf(Math.ceil(N / 256) + 1), scal: buf(8), tb: buf(4), eta: buf(2 * nx), egl: buf(4 * nx),     // eta: the surface per column, then (for susAdv) the smoothed u* per column
       // cut cells: solid fraction, the solid's line and wall length, open volume, face views, apertures, the lip
       // of side faces, the water level, and aperture x beta for the pressure operator
       sf: buf(N), geo: buf(4 * N), th: buf(N), fa: buf(4 * N), AU: buf(NU), AW: buf(NW), zU: buf(NU), lam: buf(N), CU: buf(NU), CW: buf(NW), cg: buf(4 * N),
@@ -1704,7 +1752,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       geoC: D('geoC', P0, [B.sf, B.geo, B.th, B.fa, B.solid], N, { CLOSE: CUT.close }), geoU: D('geoU', P0, [B.fa, B.th, B.AU, B.zU], NU, { AMIN: CUT.amin }), geoW: D('geoW', P0, [B.fa, B.th, B.AW], NW, { AMIN: CUT.amin }),
       level: D('level', P0, [B.f, B.th, B.geo, B.lam], N, { DRY: CUT.dry }), fillCut: D('fillCut', P0, [B.f, B.th, B.geo, B.tb], N),
       apU: D('apU', P0, [B.typ, B.lam, B.AU, B.zU, B.BU, B.CU], NU), apW: D('apW', P0, [B.AW, B.BW, B.CW], NW),
-      classify: D('classify', P0, [B.lam, B.solid, B.typ], N), clearSolid: D('clearSolid', P0, [B.f, B.solid], N),
+      classify: D('classify', P0, [B.lam, B.solid, B.typ], N), skyInit: D('skyInit', P0, [B.typ, B.sky], N), skyCol: D('skyCol', P0, [B.typ, B.sky], nx), skyRow: D('skyRow', P0, [B.typ, B.sky], nz), bubRise: D('bubRise', P0, [B.typ, B.sky, B.f, B.th, B.solid, B.eta], nx, { BE: M.bubEvery || BUB_EVERY }), clearSolid: D('clearSolid', P0, [B.f, B.solid], N),
       validU: D('validU', P0, [B.typ, B.uvA], NU), validW: D('validW', P0, [B.typ, B.wvA], NW),
       exUab: D('extrapU', P0, [B.u, B.uvA, B.u2, B.uvB, B.f], NU, EXCU()), exUba: D('extrapU', P0, [B.u2, B.uvB, B.u, B.uvA, B.f], NU, EXCU()),
       exWab: D('extrapW', P0, [B.w, B.wvA, B.w2, B.wvB, B.f], NW, EXCW()), exWba: D('extrapW', P0, [B.w2, B.wvB, B.w, B.wvA, B.f], NW, EXCW()),
@@ -1715,10 +1763,10 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       sedExner: D('sedExner', P0, [B.qb, B.bed, B.colx, B.cell, SPU], nx),
       sedAvalR: D('sedAval', P0, [B.bed, SPU], Math.ceil(nx / 2), { PAR: 0 }),
       sedAvalB: D('sedAval', P0, [B.bed, SPU], Math.ceil(nx / 2), { PAR: 1 }),
-      dyeAdv: D('dyeAdv', P0, [B.u, B.w, B.typ, B.dye, B.dye2, B.cg], N),
+      dyeAdv: D('dyeAdv', P0, [B.u, B.w, B.typ, B.dye, B.dye2, B.cg, B.nt], N),
       dyeInject: D('dyeInject', P0, [B.f, B.solid, B.dye, DIU], N),
-      partStep: D('partStep', P0, [B.u, B.w, B.f, B.solid, B.eta, B.P, PU], nT + nF),
-      partStepS: D('partStep', P0, [B.u, B.w, B.f, B.solid, B.eta, B.PS, PU2], nS),
+      partStep: D('partStep', P0, [B.u, B.w, B.f, B.solid, B.eta, B.P, B.nt, PU], nT + nF),
+      partStepS: D('partStep', P0, [B.u, B.w, B.f, B.solid, B.eta, B.PS, B.nt, PU2], nS),
       combStep: D('combStep', P0, [B.u, B.w, B.f, B.solid, B.eta, B.CB, CU], COMB.S * COMB.M),
       wireStep: D('wireStep', P0, [B.u, B.w, B.f, B.solid, B.eta, B.WB, WU], WIRE.W * WIRE.R * WIRE.K),
       plantBend: D('plantBend', P0, [B.u, B.pl, B.pf, B.po], nx),
@@ -1978,6 +2026,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     if (n & 1) { run(pass, d.fluxX); run(pass, d.updX); run(pass, d.fluxZ); run(pass, d.updZ); }
     else { run(pass, d.fluxZ); run(pass, d.updZ); run(pass, d.fluxX); run(pass, d.updX); }
     run(pass, d.tick);
+    if (M.bubbles === true && n % (M.bubEvery || BUB_EVERY) === 0) { run(pass, d.level); run(pass, d.classify); run(pass, d.skyInit); for (let r = 0; r < SKY_SWEEPS; r++) { run(pass, d.skyCol); run(pass, d.skyRow); } run(pass, d.bubRise); }
     if (M.dyeOn) { run(pass, d.level); run(pass, d.classify); run(pass, d.dyeAdv); pass.end(); enc.copyBufferToBuffer(B.dye2, 0, B.dye, 0, M.S.N * 4); pass = enc.beginComputePass(); }
     if (M.p.sediment) {
       pass.end(); enc.copyBufferToBuffer(B.ustK, 0, B.eta, M.grid.nx * 4, M.grid.nx * 4); pass = enc.beginComputePass();
@@ -2173,24 +2222,25 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     const e = M.device.createCommandEncoder(), ps = e.beginComputePass(); run(ps, M.S.d.colQ); ps.end();
     e.copyBufferToBuffer(B.egl, 0, st, 0, B.egl.size); M.device.queue.submit([e.finish()]);
     st.mapAsync(GPUMapMode.READ).then(() => {
-      const a = new Float32Array(st.getMappedRange().slice(0, 3 * n * 4)); st.unmap(); st.destroy(); M.colBusy = false;
+      const a = new Float32Array(st.getMappedRange().slice(0, 4 * n * 4)); st.unmap(); st.destroy(); M.colBusy = false;
       if (gen !== M.gen) return;
       const H = M.colHost;
       const wetNow = (i) => a[3 * i + 1] > 2 * M.grid.dx && a[3 * i + 2] > 0;
-      if (!H || H.n !== n) { M.colHost = { n, t, q: new Float32Array(n), h: new Float32Array(n), eta: new Float32Array(n), wet: new Float32Array(n), w: 0 }; for (let i = 0; i < n; i++) { M.colHost.q[i] = a[3 * i]; M.colHost.h[i] = a[3 * i + 1]; M.colHost.eta[i] = a[3 * i + 2]; M.colHost.wet[i] = wetNow(i) ? 1 : 0; } return; }
+      if (!H || H.n !== n) { M.colHost = { n, t, q: new Float32Array(n), h: new Float32Array(n), eta: new Float32Array(n), al: new Float32Array(n).fill(1), wet: new Float32Array(n), w: 0 }; for (let i = 0; i < n; i++) { M.colHost.q[i] = a[3 * i]; M.colHost.h[i] = a[3 * i + 1]; M.colHost.eta[i] = a[3 * i + 2]; M.colHost.wet[i] = wetNow(i) ? 1 : 0; } return; }
       const tau = M.p.type === 'wave' ? 3 * Math.max(M.p.T || 2, 0.5) : 3.0, al = 1 - Math.exp(-Math.max(t - H.t, 0) / tau);
       if (al <= 0) return;
       for (let i = 0; i < n; i++) {
         const wt = wetNow(i); H.wet[i] += al * ((wt ? 1 : 0) - H.wet[i]);
         if (!wt) continue;                       // a dry moment says nothing about the mean surface
-        if (H.eta[i] <= 0) { H.q[i] = a[3 * i]; H.h[i] = a[3 * i + 1]; H.eta[i] = a[3 * i + 2]; continue; }
-        H.q[i] += al * (a[3 * i] - H.q[i]); H.h[i] += al * (a[3 * i + 1] - H.h[i]); H.eta[i] += al * (a[3 * i + 2] - H.eta[i]);
+        if (H.eta[i] <= 0) { H.q[i] = a[3 * i]; H.h[i] = a[3 * i + 1]; H.eta[i] = a[3 * i + 2]; H.al[i] = a[3 * n + i]; continue; }
+        H.q[i] += al * (a[3 * i] - H.q[i]); H.h[i] += al * (a[3 * i + 1] - H.h[i]); H.eta[i] += al * (a[3 * i + 2] - H.eta[i]); H.al[i] += al * (a[3 * n + i] - H.al[i]);
       }
       H.t = t; H.w = Math.min(1, H.w + al);
     }, () => { M.colBusy = false; });
   }
   // Lines for the measured section, in metres: named levels (horizontal), lines along the flume,
-  // and marks (energy losses). River: tailwater, the energy line E = eta + U^2/2g, and the critical
+  // and marks (energy losses). River: tailwater, the energy line E = eta + alpha U^2/2g (alpha from the
+  // column's velocity profile, audit stage 8), and the critical
   // depth over the bed; wave: still water, nominal crest and trough, and the mean water level.
   M.sectionLines = function () {
     if (!M.ok || !M.grid) return null;
@@ -2208,7 +2258,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     const eta = sm(H.eta, r), h = sm(H.h, r), q = sm(H.q, r);
     const poly = (f) => { const pts = []; let seg = []; for (let i = 0; i < n; i++) { const z = ok(i) ? f(i) : NaN; if (isFinite(z)) seg.push([(i + 0.5) * dx, z]); else if (seg.length) { if (seg.length > 2) pts.push(seg); seg = []; } } if (seg.length > 2) pts.push(seg); return pts; };
     if (river) {
-      const E = new Float32Array(n); for (let i = 0; i < n; i++) { const U = q[i] / Math.max(h[i], dx); E[i] = eta[i] + U * U / (2 * G); }
+      const aK = sm(H.al, r), E = new Float32Array(n); for (let i = 0; i < n; i++) { const U = q[i] / Math.max(h[i], dx); E[i] = eta[i] + (isFinite(aK[i]) ? aK[i] : 1) * U * U / (2 * G); }
       out.lines.push({ segs: poly((i) => E[i]), label: 'energy', style: 'energy' });
       const yc = Math.cbrt(Math.max(p.q, 0) ** 2 / G);
       if (yc > dx) out.lines.push({ segs: poly((i) => eta[i] - h[i] + yc), label: 'critical depth', style: 'critical' });
