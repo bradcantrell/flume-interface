@@ -345,7 +345,7 @@ function rasterize() {
   for (let i = 0; i < nx; i++) {
     const zb = bedZ((i + 0.5) * dx), kb = Math.min(nz, Math.round(zb / dx));
     for (let k = 0; k < kb; k++) { const c = i + nx * k; R.mat[c] = MAT.SEDIMENT; R.cls[c] = scene.bed.cls; }
-    // drawing only: how much of each cell the bed covers (the model uses whole cells)
+    // how much of each cell the bed covers: for drawing, and for the model's cut cells (a slope acts as a slope)
     for (let k = 0; k < nz; k++) { const fr = (zb - k * dx) / dx; if (fr <= 0) break; R.frac[i + nx * k] = Math.min(1, fr); }
   }
   // shapes, in order: later shapes cover earlier ones; the eraser writes water. Plants and
@@ -357,9 +357,11 @@ function rasterize() {
     const k0 = Math.max(0, Math.floor(b.z0 / dx - 0.5)), k1 = Math.min(nz - 1, Math.ceil(b.z1 / dx - 0.5));
     const pr = sh.props || {}, opaque = sh.mat === MAT.SOLID || sh.mat === MAT.SEDIMENT, eraser = sh.mat === MAT.FLUID;
     for (let k = k0; k <= k1; k++) for (let i = i0; i <= i1; i++) {
-      // drawing only: the fraction of the cell the shape covers (3 x 3 samples)
+      // the fraction of the cell the shape covers (3 x 3 samples; a cell on the shape's edge is sampled again
+      // at 6 x 6, since the model cuts its cells by this fraction and ninths would make a slope rough)
       if (opaque || eraser) {
         let cov = 0; for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) if (contains(sh, (i + (a + 0.5) / 3) * dx, (k + (b + 0.5) / 3) * dx)) cov++;
+        if (cov > 0 && cov < 9) { cov = 0; for (let a = 0; a < 6; a++) for (let b = 0; b < 6; b++) if (contains(sh, (i + (a + 0.5) / 6) * dx, (k + (b + 0.5) / 6) * dx)) cov++; cov /= 4; }
         cov /= 9; const cc = i + nx * k;
         if (opaque) R.frac[cc] = Math.max(R.frac[cc], cov); else R.frac[cc] = Math.min(R.frac[cc], 1 - cov);
       }

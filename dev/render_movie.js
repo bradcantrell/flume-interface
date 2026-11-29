@@ -1,6 +1,6 @@
 // Render a scene on the GPU (Dawn) to PNG frames and an MP4, for reviewing the look on real hardware.
-//   node dev/render_movie.js <scene: jump|waves> <out dir> [seconds] [fps]
-//   env: WARM (s of spin-up, default 4), STREAK=<exposure s> (long exposure on), COMB=1|<x m> (smoke comb on, at x), SWITCH=<s> (change to the scene's second design at s: ghosts), WIRES=x1,x2 (bubble wires), LIGHT, GAIN (its tuning), PARTS=tracers|foam|none (draw one kind only, for tuning), FRAMES=a,b (stills only)
+//   node dev/render_movie.js <scene: jump|block|waves|beach|hump> <out dir> [seconds] [fps]
+//   env: WARM (s of spin-up, default 4), STREAK=<exposure s> (long exposure on), COMB=1|<x m> (smoke comb on, at x), SWITCH=<s> (change to the scene's second design at s: ghosts), WIRES=x1,x2 (bubble wires), LIGHT, GAIN (its tuning), PARTS=tracers|foam|none (draw one kind only, for tuning), FRAMES=a,b (stills only), CUT=0 (whole cells instead of cut cells)
 // Water and particles come from model.js's renderer (offscreen); solids and sediment are drawn on the
 // CPU the way the page draws them (black background, sand, grey solids), then ffmpeg makes the MP4.
 'use strict';
@@ -27,6 +27,12 @@ const SCENES = {
   // waves over a submerged reef breaking on a sand beach
   waves: { L: 20, H: 1.0, dx: 0.0125, p: { type: 'wave', h0: 0.45, H: 0.12, T: 2.2, farEnd: 'beach', absorb: true, sediment: false },
     paint: (x, z) => { const bed = x < 9 ? 0.06 : 0.06 + (x - 9) * 0.07; if (z < bed) return 4; if (x > 6.5 && x < 7.8 && z < 0.32 - Math.abs(x - 7.15) * 0.3) return 1; return 0; }, view: { x0: 5.2, z0: -0.04, L: 10.8, ve: 3, H: 400 }, crests: [[6.5, 7.8, 0.32]] },
+  // waves running up a plain 1:8 beach (a solid slope): the swash tongue on the slope
+  beach: { L: 10, H: 0.7, dx: 0.01, p: { type: 'wave', h0: 0.30, H: 0.07, T: 1.8, farEnd: 'wall', absorb: true, sediment: false },
+    paint: (x, z) => (z < Math.max(0.02, 0.02 + (x - 5.5) / 8) ? 1 : 0), view: { x0: 5.0, z0: 0.0, L: 4.0, ve: 2, H: 440 } },
+  // the check's smooth hump: a river over a cosine hump 0.1 m high
+  hump: { L: 10, H: 0.6, dx: 0.01, p: { type: 'river', h0: 0.32, q: 0.12, hout: 0.30, sediment: false },
+    paint: (x, z) => (z < 0.02 + (Math.abs(x - 4) < 1 ? 0.05 * (1 + Math.cos(Math.PI * (x - 4))) : 0) ? 1 : 0), view: { x0: 2.4, z0: -0.01, L: 3.6, ve: 2, H: 420 } },
 };
 
 (async () => {
@@ -39,12 +45,15 @@ const SCENES = {
   const res = await M.init({ gpu: create(['adapter=' + (process.env.FLUME_ADAPTER || '4070'), 'backend=vulkan']) }); if (!res.ok) { console.log(res.reason); process.exit(1); }
   const nx = Math.round(S.L / S.dx), nz = Math.round(S.H / S.dx), N = nx * nz, dx = S.dx;
   const r = { nx, nz, dx, mat: new Uint8Array(N), p1: new Float32Array(N), p2: new Float32Array(N), p3: new Float32Array(N), p4: new Float32Array(N), cls: new Uint8Array(N), frac: new Float32Array(N) };
-  // material by the cell centre, coverage by 4x4 samples (smooth outlines, as the page's painter)
-  for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) {
-    const m = S.paint((i + 0.5) * dx, (k + 0.5) * dx); let n = 0;
-    for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) if (S.paint((i + (a + 0.5) / 4) * dx, (k + (b + 0.5) / 4) * dx)) n++;
-    if (m) { r.mat[i + nx * k] = m; r.frac[i + nx * k] = n / 16; }
-  }
+  // material by the cell centre, coverage of every cell by 8x8 samples (as the page's painter: smooth
+  // outlines, and the fractions the model cuts its cells by); CUT=0 keeps whole cells, for comparison
+  const cover = (paint, rr) => { for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) {
+    const m = paint((i + 0.5) * dx, (k + 0.5) * dx); let n = 0;
+    for (let a = 0; a < 8; a++) for (let b = 0; b < 8; b++) { const pm = paint((i + (a + 0.5) / 8) * dx, (k + (b + 0.5) / 8) * dx); if (pm === 1 || pm === 4) n++; }
+    if (m) rr.mat[i + nx * k] = m; rr.frac[i + nx * k] = n / 64;
+  } };
+  cover(S.paint, r);
+  if (process.env.CUT === '0') M.cutCells = false;
   M.setScale('lab'); Object.assign(M.p, S.p); M.setGrid({ nx, nz, dx }, r); M.reset();
   const W = 1600, H = +(process.env.H || S.view.H || 480), v = S.view, sc = W / v.L, view = { x0: v.x0, z0: v.z0, s: sc, ve: v.ve, cw: W, ch: H, dpr: 1 };
   // the section cut, as the page draws it: nothing inside solids and sediment (black), a pink line on
@@ -80,9 +89,7 @@ const SCENES = {
       // the design changes, as on the page: the old cut and mean water line become the ghost
       switched = true; ghostWater = M.meanSurface(); ghostMask = inS;
       const r2 = { nx, nz, dx, mat: new Uint8Array(N), p1: new Float32Array(N), p2: new Float32Array(N), p3: new Float32Array(N), p4: new Float32Array(N), cls: new Uint8Array(N), frac: new Float32Array(N) };
-      for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) { const m = S.paint2((i + 0.5) * dx, (k + 0.5) * dx); let c2 = 0;
-        for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) if (S.paint2((i + (a + 0.5) / 4) * dx, (k + (b + 0.5) / 4) * dx)) c2++;
-        if (m) { r2.mat[i + nx * k] = m; r2.frac[i + nx * k] = c2 / 16; } }
+      cover(S.paint2, r2);
       M.setRaster(r2); inS = maskOf(S.paint2); drawMat();
       if (S.crests2) S.view.crests = S.crests2;
     }

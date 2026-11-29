@@ -32,6 +32,7 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     return r;
   }
   async function setup(r, params) {
+    if (process.env.FLUME_CUT === '0') M.cutCells = false;      // whole cells, for comparison
     if (process.env.FLUME_EXLINU) M.exlinU = +process.env.FLUME_EXLINU; if (process.env.FLUME_EXLINW) M.exlinW = +process.env.FLUME_EXLINW;
     M.device.pushErrorScope('validation');
     M.setScale('lab'); Object.assign(M.p, { sediment: false }, params);   // the moving bed is off unless a check turns it on
@@ -48,6 +49,14 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     return m;
   }
   async function volume(r) { const f = await M.debug.read('f'); let s = 0; for (let c = 0; c < r.nx * r.nz; c++) s += f[c]; return s * r.dx * r.dx; }
+  // cut cells: a flume whose bed follows zb(x), given as the page gives it (material by the cell centre and
+  // the fraction of each cell the bed covers), and the water volume with each cell's open share
+  function slopeFlume(L, H, dx, zb, mat = 1) {
+    const r = flume(L, H, dx, (x, z) => (z < zb(x) ? mat : 0)); r.frac = new Float32Array(r.nx * r.nz);
+    for (let i = 0; i < r.nx; i++) for (let k = 0; k < r.nz; k++) { const fr = (zb((i + 0.5) * dx) - k * dx) / dx; if (fr <= 0) break; r.frac[i + r.nx * k] = Math.min(1, fr); }
+    return r;
+  }
+  async function volumeCut(r) { const f = await M.debug.read('f'), th = await M.debug.read('th'); let s = 0; for (let c = 0; c < r.nx * r.nz; c++) s += f[c] * th[c]; return s * r.dx * r.dx; }
   const stepFor = (dx, v) => 0.4 * dx / v;
 
   const ONLY = (process.env.FLUME_ONLY || '').split(',').filter(Boolean);
@@ -175,21 +184,31 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
       'before ' + (before * 1000).toFixed(0) + ' mm (Fr ' + FrB.toFixed(2) + '), after ' + (after * 1000).toFixed(0) + ' mm, Belanger ' + (h2B * 1000).toFixed(0) + ' mm');
     // the measured section: the energy lost across the jump, as marked on the energy line, against
     // the classical loss for the measured depths, (y2 - y1)^3 / (4 y1 y2)
-    const sdt = dt; for (let tt = 0; tt < 10; tt += 0.25) { await M.debug.steps(Math.round(0.25 / sdt), sdt); await M.debug.readColumns(); }
-    const sec = M.sectionLines(), mk = sec && sec.marks.length ? sec.marks.slice().sort((a, b) => (b.z0 - b.z1) - (a.z0 - a.z1))[0] : null;
     // two textbook estimates of the loss for the measured time-mean depths before (y1) and after
     // (y2): the energy balance E = z + y + q^2/(2 g y^2), and the classical (y2 - y1)^3 / (4 y1 y2),
     // which assumes y2 is exactly conjugate; a real flume sits between them
     const Eb = zb + before + q * q / (2 * g * before * before), Ea = zb + after + q * q / (2 * g * after * after);
-    const dBal = Eb - Ea, dCls = toe ? Math.pow(after - before, 3) / (4 * before * after) : 0, dE = mk ? mk.z0 - mk.z1 : 0;
+    const dBal = Eb - Ea, dCls = toe ? Math.pow(after - before, 3) / (4 * before * after) : 0;
     const lo = 0.9 * Math.min(dBal, dCls), hi = 1.1 * Math.max(dBal, dCls);
-    // the jump's extent from the time-mean depths: from where the depth starts to rise above the jet
-    // (1.2 y1) to where it nearly reaches the depth after the jump (0.9 y2); the mark must overlap it
-    // (taken from the same column average the mark is drawn from, so a jump still drifting is seen once)
-    const Hc = M.colHost, depC = (x) => Hc.eta[Math.round(x / d1)] - zb, xsC = []; for (let x = 0.5; x < 7.5; x += 0.02) xsC.push(x);
-    const jStart = xsC.find((x) => depC(x) > 1.2 * before && depC(x + 0.3) > depC(x)), jEnd = jStart != null ? xsC.find((x) => x > jStart && depC(x) > 0.9 * after) : NaN;
-    check('measured section: the energy loss marked at the jump lies between the two textbook estimates (within 10%), on the jump', mk && dE > lo && dE < hi && mk.x1 > jStart - 0.15 && mk.x0 < jEnd + 0.15 && mk.x1 - mk.x0 < 2.0,
-      (process.env.FLUME_DEBUG ? JSON.stringify(sec.marks.map(m => [m.x0.toFixed(2), m.x1.toFixed(2), ((m.z0 - m.z1) * 1000).toFixed(1)])) + ' ' : '') + 'marked ' + (dE * 1000).toFixed(1) + ' mm over ' + (mk ? mk.x0.toFixed(2) + '-' + mk.x1.toFixed(2) + ' m' : '-') + ' (jump ' + (jStart || 0).toFixed(2) + '-' + (jEnd || 0).toFixed(2) + ' m), energy balance ' + (dBal * 1000).toFixed(1) + ' mm, classical ' + (dCls * 1000).toFixed(1) + ' mm, toe ' + (toe ? toe.toFixed(2) : '-') + ' m');
+    // The mark is drawn from a few seconds' mean of an eddying flow, so it is looked at three times
+    // (after 10, 13 and 16 s) and must hold in two of the three. One look alone depends on the eddies
+    // of the moment: the waves behind the roller sometimes join the jump's steep stretch and the mark
+    // runs on down the flume. Which moment that is changes with rounding (the unchanged model fails a
+    // single look when g is changed in its eighth digit: a mark 2.35 m long).
+    const looks = [];
+    for (let lk = 0; lk < 3; lk++) {
+      for (let tt = 0; tt < (lk ? 3 : 10); tt += 0.25) { await M.debug.steps(Math.round(0.25 / dt), dt); await M.debug.readColumns(); }
+      const sec = M.sectionLines(), mk = sec && sec.marks.length ? sec.marks.slice().sort((a, b) => (b.z0 - b.z1) - (a.z0 - a.z1))[0] : null, dE = mk ? mk.z0 - mk.z1 : 0;
+      // the jump's extent from the time-mean depths: from where the depth starts to rise above the jet
+      // (1.2 y1) to where it nearly reaches the depth after the jump (0.9 y2); the mark must overlap it
+      // (taken from the same column average the mark is drawn from, so a jump still drifting is seen once)
+      const Hc = M.colHost, depC = (x) => Hc.eta[Math.round(x / d1)] - zb, xsC = []; for (let x = 0.5; x < 7.5; x += 0.02) xsC.push(x);
+      const jStart = xsC.find((x) => depC(x) > 1.2 * before && depC(x + 0.3) > depC(x)), jEnd = jStart != null ? xsC.find((x) => x > jStart && depC(x) > 0.9 * after) : NaN;
+      looks.push({ ok: !!(mk && dE > lo && dE < hi && mk.x1 > jStart - 0.15 && mk.x0 < jEnd + 0.15 && mk.x1 - mk.x0 < 2.0),
+        text: (dE * 1000).toFixed(1) + ' mm over ' + (mk ? mk.x0.toFixed(2) + '-' + mk.x1.toFixed(2) + ' m' : '-') + ' (jump ' + (jStart || 0).toFixed(2) + '-' + (jEnd || 0).toFixed(2) + ' m)' });
+    }
+    check('measured section: the energy loss marked at the jump lies between the two textbook estimates (within 10%), on the jump (in two of three looks)', looks.filter(l => l.ok).length >= 2,
+      'marked ' + looks.map(l => l.text + (l.ok ? '' : ' no')).join('; ') + '; energy balance ' + (dBal * 1000).toFixed(1) + ' mm, classical ' + (dCls * 1000).toFixed(1) + ' mm, toe ' + (toe ? toe.toFixed(2) : '-') + ' m');
   }
 
   // 7. porous block across the whole flume: head drop = integral of (A u + B u^2)/g, superficial u
@@ -691,8 +710,7 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     const rows = []; let ok = true;
     for (const hdx of [0.02, 0.01]) {
       const zb = 0.02, hd = 0.30, q = 0.12, bed = (x) => zb + (Math.abs(x - 4) < 1 ? 0.05 * (1 + Math.cos(Math.PI * (x - 4))) : 0);
-      const r = flume(10, 0.6, hdx, (x, z) => (z < bed(x) ? 1 : 0)); r.frac = new Float32Array(r.nx * r.nz);
-      for (let i = 0; i < r.nx; i++) for (let k = 0; k < r.nz; k++) { const fr = (bed((i + 0.5) * hdx) - k * hdx) / hdx; if (fr <= 0) break; r.frac[i + r.nx * k] = Math.min(1, fr); }
+      const r = slopeFlume(10, 0.6, hdx, bed);
       M.wallFriction = false;
       await setup(r, { type: 'river', h0: zb + hd, q, hout: hd });
       const dt = stepFor(hdx, 1.2); await M.debug.steps(Math.round(60 / dt), dt);
@@ -706,6 +724,53 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
       rows.push((hdx * 100) + ' cm: ' + (loss * 1000).toFixed(2) + ' mm (2 to crest ' + ((E(2) - E(4)) * 1000).toFixed(2) + ', crest to 7 m ' + ((E(4) - E(7)) * 1000).toFixed(2) + '; crest velocity head ' + (vh * 1000).toFixed(1) + ' mm, q at 2, 4, 7 m ' + [2, 4, 7].map(x => (Q[Math.round(x / hdx)] / n).toFixed(4)).join(' ') + ')');
     }
     check('a smooth hump without wall friction keeps its energy line level (loss from 2 to 7 m under 1 mm at 2 and 1 cm cells)', ok, rows.join('; '));
+  }
+
+  // 35. cut cells at the waterline: still water on a 1:10 slope stays still and level (each cut cell's
+  //     water level is found from its shape, so neighbours at one level hold one pressure), and water
+  //     sloshing up and down the slope keeps its volume
+  if (want('cutbeach')) {
+    const bdx = 0.02, bed = (x) => 0.05 + Math.max(0, (x - 2) / 10), r = slopeFlume(6, 0.6, bdx, bed), nx = r.nx, nz = r.nz;
+    await setup(r, { type: 'wave', h0: 0.30, H: 0, T: 2, farEnd: 'wall', absorb: false });
+    const dt = stepFor(bdx, 1.0), v0 = await volumeCut(r);
+    await M.debug.steps(1000, dt);
+    const vs = await maxSpeed(r), v1 = await volumeCut(r), eta = await M.debug.read('eta');
+    let off = 0, wetCols = 0; for (let i = 0; i < nx; i++) if (eta[i] > 0 && bed((i + 0.5) * bdx) < 0.30 - bdx) { off = Math.max(off, Math.abs(eta[i] - 0.30)); wetCols++; }
+    check('still water on a 1:10 slope stays still (top speed under 5 mm/s after 1000 steps), level (within 1 mm) and keeps its volume (within 0.01%)',
+      vs < 0.005 && off < 0.001 && wetCols > 100 && Math.abs(v1 - v0) / v0 < 1e-4, 'top speed ' + (vs * 1000).toFixed(2) + ' mm/s, surface off by up to ' + (off * 1000).toFixed(2) + ' mm, volume ' + (100 * (v1 - v0) / v0).toFixed(4) + '%');
+    // a block of water let go at the deep end runs up the slope and back
+    M.reset();
+    const f = await M.debug.read('f'), f2 = new Float32Array(f); for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) { const x = (i + 0.5) * bdx, z = (k + 0.5) * bdx; if (x < 1.2 && z > 0.06 && z < 0.5) f2[i + nx * k] = 1; }
+    M.debug.write('f', f2);
+    // (the surge reaches several m/s when it lands on the slope: a step for 8 m/s)
+    const va = await volumeCut(r), dts = stepFor(bdx, 8); let hi = 0;
+    for (let t = 0; t < 12; t += 0.5) { await M.debug.steps(Math.round(0.5 / dts), dts); const e = await M.debug.read('eta'); let hn = 0; for (let i = 0; i < nx; i++) if (e[i] > 0) hn = Math.max(hn, (i + 0.5) * bdx); hi = Math.max(hi, hn);
+      if (process.env.FLUME_DEBUG) console.log('  t ' + (t + 0.5).toFixed(1) + ' s: volume ' + (100 * ((await volumeCut(r)) / va - 1)).toFixed(3) + '%, wet to x = ' + hn.toFixed(2) + ' m, top speed ' + (await maxSpeed(r)).toFixed(2) + ' m/s'); }
+    const vb = await volumeCut(r);
+    check('water sloshing up and down the slope keeps its volume (within 0.1% over 12 s)', Math.abs(vb - va) / va < 0.001 && hi > 4.9,
+      'volume ' + (100 * (vb - va) / va).toFixed(3) + '%, ran up to x = ' + hi.toFixed(2) + ' m (still shoreline at 4.50 m)');
+  }
+
+  // 36. friction on a cut bed: the same river over a bed on a cell boundary and over beds that cut
+  //     their cells (a quarter, a half and three quarters of a cell higher) has Keulegan's energy slope
+  //     for its own depth, wherever the bed crosses its cell. The water is raised with the bed, and by a
+  //     few mm more so the surface sits at the same place in its cell every time (a surface exactly on
+  //     a cell's middle is noisy, which is not the bed's doing).
+  if (want('cutfriction')) {
+    const fdx = 0.01, q = 0.10, ks = 0.001, rows = [], rel = [];
+    for (const zb of (process.env.FLUME_CUTZB ? process.env.FLUME_CUTZB.split(',').map(Number) : [0.02, 0.0225, 0.025, 0.0275])) {
+      const hd = (Math.round((zb + 0.20) / fdx - 0.3) + 0.3) * fdx - zb;
+      const r = slopeFlume(10, 0.4, fdx, () => zb), nx = r.nx;
+      await setup(r, { type: 'river', h0: zb + hd, q, hout: hd });
+      const dt = stepFor(fdx, 1.0); await M.debug.steps(Math.round(60 / dt), dt);
+      const Q = new Float64Array(nx), Hh = new Float64Array(nx), Et = new Float64Array(nx); let n = 0;
+      for (let t = 0; t < 10; t += 0.5) { await M.debug.steps(Math.round(0.5 / dt), dt); const a = await M.debug.columns(); for (let i = 0; i < nx; i++) { Q[i] += a[3 * i]; Hh[i] += a[3 * i + 1]; Et[i] += a[3 * i + 2]; } n++; }
+      const E = (x) => { const i = Math.round(x / fdx); return Et[i] / n + (Q[i] / Hh[i]) ** 2 / (2 * g); };
+      const S = (E(4) - E(8)) / 4, h = Hh[Math.round(6 / fdx)] / n, SK = ((q / h) / (2.44 * Math.log(11.04 * h / ks))) ** 2 / (g * h);
+      rel.push(S / SK); rows.push('bed ' + (zb * 1000).toFixed(1) + ' mm: ' + (S * 1e4).toFixed(2) + 'e-4 at depth ' + (h * 1000).toFixed(1) + ' mm, ' + (S / SK).toFixed(2) + ' of Keulegan');
+    }
+    const worst = Math.max(...rel.map(v => Math.abs(v - 1)));
+    check("a bed rubs alike wherever it crosses its cells (energy slope within 12% of Keulegan's on a cell boundary and at a quarter, a half and three quarters of a cell)", worst < 0.12, rows.join('; '));
   }
 
   console.log(`\n${pass} passed, ${fail} failed`);
