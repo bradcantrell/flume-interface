@@ -667,8 +667,13 @@ fn cut(s:f32) -> f32 { return select(1.0 + s, s, s > 0.0); }
           fs = wsf*csf - kmixz(k, us, zb, h)*(C - cs[3u*cn+q])/dx; } }
         co[3u*c+q] = max(C - prm.dt/dx*(aE*fe - aW*fw + aN*fN - aS*fs)/to, 0.0);
       }`, MM + `fn sand(cc:u32, i:u32, k:u32) -> bool { if (typ[cc] != 1u) { return false; } let z = bed[3u*i]; return !(z >= 0.0 && (f32(k) + 0.5)*prm.dx < z); }
-fn kmix(k:u32, us:f32, zb:f32, h:f32) -> f32 { let z = clamp((f32(k) + 0.5)*prm.dx - zb, 0.0, h); return 0.41*us*z*(1.0 - z/h) + 1e-6; }
-fn kmixz(k:u32, us:f32, zb:f32, h:f32) -> f32 { let z = clamp(f32(k)*prm.dx - zb, 0.0, h); return 0.41*us*z*(1.0 - z/h) + 1e-6; }
+// mixing height: the depth in a river; under waves the wave boundary layer, 2 kappa u* / omega (audit I5:
+// the river's full-depth profile stirred sand through the whole column under every wave; above the layer
+// the resolved eddies of breaking carry it)
+fn hmix(us:f32, h:f32) -> f32 { if (prm.mode < 0.5 || WBL == 0u) { return h; } return clamp(2.0*0.41*us/max(prm.om, 1e-3), prm.dx, h); }
+fn kmix(k:u32, us:f32, zb:f32, h:f32) -> f32 { let hm = hmix(us, h); let z = clamp((f32(k) + 0.5)*prm.dx - zb, 0.0, hm); return 0.41*us*z*(1.0 - z/hm) + 1e-6; }
+fn kmixz(k:u32, us:f32, zb:f32, h:f32) -> f32 { let hm = hmix(us, h); let z = clamp(f32(k)*prm.dx - zb, 0.0, hm); return 0.41*us*z*(1.0 - z/hm) + 1e-6; }
+override WBL: u32 = 1u;
 // the concentration in cell (i, k), or the fallback where that cell is not water (zero gradient)
 fn cv(i:i32, k:i32, q:u32, fb:f32) -> f32 { if (i < 0 || k < 0 || i >= i32(prm.nx) || k >= i32(prm.nz)) { return fb; } let c = u32(i) + prm.nx*u32(k); if (typ[c] != 1u) { return fb; } return cs[3u*c+q]; }
 // limited face value from the cell upstream of the donor, the donor, and the receiver
@@ -711,9 +716,10 @@ fn face(cuu:f32, cu:f32, cd:f32) -> f32 { return cu + 0.5*vl(cu - cuu, cd - cu);
         cs[3u*c1+q] = max(Cb + prm.dt*(E - D)/(t1*dx), 0.0);
         colx[6u*i+q] = D - E;
       }`),
-    // flexible plants (Luhar & Nepf 2011), per column: the Cauchy number Ca = rho Cd d u^2 l^3 / EI
+    // flexible plants (Luhar & Nepf 2011), per column: the Cauchy number Ca = (1/2) rho Cd d u^2 l^3 / EI
+    // (their Eq. 8, read at the source 2026-11-29; the 1/2 was missing before, so plants bent too far)
     // from the mean velocity over the plants gives the effective length
-    // l_e / l = 1 - (1 - 0.9 Ca^(-1/3)) / (1 + 8 Ca^(-3/2)); bent plants drag only over their lower
+    // l_e / l = 1 - (1 - 0.9 Ca^(-1/3)) / (1 + 8 Ca^(-3/2)) (their Eq. 16 without buoyancy, B = 0); bent plants drag only over their lower
     // l_e (pf = 1 below base + l_e, 0 above). Quasi-static: under waves the meadow sways with each wave.
     // pl per column: base (m), length (m), stem d (m), Cd, EI (N m2); out: l_e/l and flow direction
     plantBend: K([['u', 'f'], ['pl', 'f'], ['pf', 'f'], ['po', 'f']], `let i = c; if (i >= prm.nx) {return;}
@@ -724,7 +730,7 @@ fn face(cuu:f32, cu:f32, cd:f32) -> f32 { return cu + 0.5*vl(cu - cuu, cd - cu);
       var us = 0.0; var n = 0.0;
       for (var k = k0; k < k1; k++) { us += 0.5*(u[i+W*k] + u[i+1u+W*k]); n += 1.0; }
       let U = select(0.0, us/n, n > 0.0);
-      let Ca = 1000.0*pl[5u*i+3u]*pl[5u*i+2u]*U*U*l*l*l/max(pl[5u*i+4u], 1e-12);
+      let Ca = 0.5*1000.0*pl[5u*i+3u]*pl[5u*i+2u]*U*U*l*l*l/max(pl[5u*i+4u], 1e-12);
       var r = 1.0;
       if (Ca > 1e-6) { r = 1.0 - (1.0 - 0.9*pow(Ca, -1.0/3.0))/(1.0 + 8.0*pow(Ca, -1.5)); }
       r = clamp(r, 0.05, 1.0);
@@ -1716,7 +1722,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       combStep: D('combStep', P0, [B.u, B.w, B.f, B.solid, B.eta, B.CB, CU], COMB.S * COMB.M),
       wireStep: D('wireStep', P0, [B.u, B.w, B.f, B.solid, B.eta, B.WB, WU], WIRE.W * WIRE.R * WIRE.K),
       plantBend: D('plantBend', P0, [B.u, B.pl, B.pf, B.po], nx),
-      susAdv: D('susAdv', P0, [B.u, B.w, B.typ, B.cs, B.cs2, B.bed, B.eta, B.cg, SPU], N),
+      susAdv: D('susAdv', P0, [B.u, B.w, B.typ, B.cs, B.cs2, B.bed, B.eta, B.cg, SPU], N, { WBL: M.wbl === false ? 0 : 1 }),
       susBed: D('susBed', P0, [B.typ, B.bed, B.cell, B.cs, B.colx, B.ust, B.ustK, B.th, SPU], nx),
       sedCells: D('sedCells', P0, [B.sedm, B.bed, B.cell, B.colx, B.tb, B.ks, B.cs, SPU], N),
       colWater: D('colWater', P0, [B.f, B.th, B.sf, B.bed, SPU], nx, { CLOSE: CUT.close }),

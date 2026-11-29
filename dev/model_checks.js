@@ -14,6 +14,7 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
   let M = null;
   globalThis.registerModel = (m) => { M = m; };
   vm.runInThisContext(fs.readFileSync(path.join(__dirname, '..', 'model.js'), 'utf8'), { filename: 'model.js' });
+  if (process.env.FLUME_WBL === '0') M.wbl = false;   // diagnostic: river mixing profile under waves (before 2026-11-29)
 
   let pass = 0, fail = 0;
   const check = (name, ok, detail) => { if (ok) { pass++; console.log('  ok  ' + name + (detail ? '  (' + detail + ')' : '')); } else { fail++; console.log('  FAIL ' + name + (detail ? '  — ' + detail : '')); } };
@@ -405,12 +406,31 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
   }
   // 19. bed plus suspended sediment is conserved in a closed wave flume (bed speed-up 1)
   if (want('susmass')) {
-    const rr = setCls(sandFlume(12, 0.8, dx, (x) => 0.08 + 0.025 * x), 0);
-    await setup(rr, { type: 'wave', h0: 0.42, H: 0.12, T: 2.0, farEnd: 'wall', absorb: true, sediment: true, morfac: 1 });
-    const N = rr.nx * rr.nz, total = async () => { const b = await readBed(), c2 = await M.debug.read('cs'), th = await M.debug.read('th'); let m = 0; for (let c = 0; c < N; c++) m += (c2[3 * c] + c2[3 * c + 1] + c2[3 * c + 2]) * th[c]; return { bed: bedVolume(b) * dx * 0.6, sus: m * dx * dx }; };
-    const t0 = await total(); await M.debug.steps(Math.round(30 / stepFor(dx, 1.0)), stepFor(dx, 1.0)); const t1 = await total();
-    const tot0 = t0.bed + t0.sus, tot1 = t1.bed + t1.sus;
-    check('bed plus suspended sediment is conserved in a closed wave flume (within 0.1%)', t1.sus > 0 && Math.abs(tot1 - tot0) / tot0 < 0.001, 'suspended ' + (t1.sus * 1e6).toFixed(1) + ' cm2, total change ' + (100 * (tot1 - tot0) / tot0).toFixed(4) + '%');
+    // Stepped as the page steps (M.frame: every-frame time step from the fastest water). Breaking throws
+    // jets of several m/s, and a fixed step sized for 1 m/s took the sand past Courant 1: its clip at zero
+    // then made sand, the amount jumped tenfold in bursts, and runs disagreed (audit I5, 2026-11-29).
+    // FLUME_SUS_RUNS=1: five wave heights for 60 s, and their mean suspended amount over 35-60 s must
+    // agree within 20%.
+    const many = !!process.env.FLUME_SUS_RUNS, heights = many ? [0.12, 0.118, 0.122, 0.116, 0.124] : [0.12], means = [];
+    for (const Hs of heights) {
+      const rr = setCls(sandFlume(12, 0.8, dx, (x) => 0.08 + 0.025 * x), 0);
+      await setup(rr, { type: 'wave', h0: 0.42, H: Hs, T: 2.0, farEnd: 'wall', absorb: true, sediment: true, morfac: 1 });
+      const N = rr.nx * rr.nz, total = async () => { const b = await readBed(), c2 = await M.debug.read('cs'), th = await M.debug.read('th'); let m = 0; for (let c = 0; c < N; c++) m += (c2[3 * c] + c2[3 * c + 1] + c2[3 * c + 2]) * th[c]; return { bed: bedVolume(b) * dx * 0.6, sus: m * dx * dx }; };
+      M.particles = false; M.settle = 10;
+      const t0 = await total(); let ser = '', late = 0, cmx = 0;
+      for (let j = 0; j < (many ? 12 : 6); j++) {
+        const tEnd = M.t + 5;
+        while (M.t < tEnd) { M.frame(1 / 60, true); await M.device.queue.onSubmittedWorkDone(); await new Promise(res => setTimeout(res, 1)); const sc = await M.debug.read('scal'); const co = sc[7] * M.dt / dx; if (isFinite(co)) cmx = Math.max(cmx, co); }
+        if (many) { const sv = (await total()).sus * 1e4; ser += ' ' + sv.toFixed(2); if (j >= 6) late += sv / 6; }
+      }
+      M.particles = true;
+      if (many) { means.push(late); console.log('    H ' + Hs + ': suspended cm2 every 5 s' + ser + ', mean 35-60 s ' + late.toFixed(2)); }
+      const t1 = await total(), tot0 = t0.bed + t0.sus, tot1 = t1.bed + t1.sus;
+      check('bed plus suspended sediment is conserved in a closed wave flume (within 0.1%)', t1.sus > 0 && Math.abs(tot1 - tot0) / tot0 < 0.001,
+        'suspended ' + (t1.sus * 1e4).toFixed(2) + ' cm2 per metre of width at ' + Math.round(M.t) + ' s, total change ' + (100 * (tot1 - tot0) / tot0).toFixed(4) + '%, largest Courant ' + cmx.toFixed(2) + (many ? ' (H ' + Hs + ')' : ''));
+    }
+    if (many) { const avg = means.reduce((a, b) => a + b, 0) / means.length, dev = Math.max(...means.map(v => Math.abs(v / avg - 1)));
+      check('suspension under breaking waves repeats across five wave heights (means within 20%)', dev < 0.2, 'means ' + means.map(v => v.toFixed(2)).join(', ') + ' cm2, largest departure ' + (100 * dev).toFixed(0) + '%'); }
   }
 
   // 20. armouring: clear water (no sediment supply) over a 50/50 bed of fine sand and gravel, a flow
@@ -446,10 +466,14 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
       if (EI < 1) {
         const po = await M.debug.read('po'), u = await M.debug.read('u'), i = Math.round(4 / dx), l = 0.20;
         let us = 0, n = 0; for (let k = Math.floor(zb / dx); k < Math.ceil((zb + l) / dx); k++) { us += 0.5 * (u[i + (rr.nx + 1) * k] + u[i + 1 + (rr.nx + 1) * k]); n++; }
-        Ucan = us / n; const Ca = 1000 * cd * stem * Ucan * Ucan * l ** 3 / EI;
+        Ucan = us / n; const Ca = 0.5 * 1000 * cd * stem * Ucan * Ucan * l ** 3 / EI;   // Luhar & Nepf 2011 Eq. 8
         rLN = Math.min(1, Math.max(0.05, 1 - (1 - 0.9 * Math.pow(Ca, -1 / 3)) / (1 + 8 * Math.pow(Ca, -1.5)))); rGPU = po[2 * i];
       }
     }
+    // the formula against the paper's own numbers (Luhar & Nepf 2011, read 2026-11-29): Eq. 16 with B = 0,
+    // and their shooting-method posture gives l_e/l = 0.30 at Ca = 32 (Fig. 2b) and 0.9-1 for Ca < 2
+    const eq16 = (Ca) => 1 - (1 - 0.9 * Math.pow(Ca, -1 / 3)) / (1 + 8 * Math.pow(Ca, -1.5));
+    check('the reconfiguration formula matches Luhar & Nepf 2011 (l_e/l 0.30 at Ca 32, at least 0.9 at Ca 2)', Math.abs(eq16(32) - 0.30) < 0.02 && eq16(2) >= 0.9, 'Eq. 16 at Ca 32: ' + eq16(32).toFixed(3) + ', at Ca 2: ' + eq16(2).toFixed(3));
     check('flexible plants bend as Luhar & Nepf for the canopy velocity (within 2%)', rGPU > 0 && Math.abs(rGPU / rLN - 1) < 0.02, 'l_e/l ' + rGPU.toFixed(3) + ' vs ' + rLN.toFixed(3) + ' at ' + (Ucan * 100).toFixed(1) + ' cm/s');
     check('a flexible meadow resists less than the same meadow rigid', drops[2e-5] > 0 && drops[2e-5] < 0.9 * drops[1e6], 'head drop ' + (drops[2e-5] * 1000).toFixed(1) + ' mm flexible vs ' + (drops[1e6] * 1000).toFixed(1) + ' mm rigid, bent to ' + (100 * rGPU).toFixed(0) + '% of its length');
   }
