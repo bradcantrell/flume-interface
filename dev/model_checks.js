@@ -491,20 +491,24 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
   // Table 1, read at the source): T 2.0 s on 1:20 with 0.2 mm sand broke as a spilling breaker at Hb 13.7 cm,
   // hb 14.1 cm. The susmass case (12 cm, 2 s, 1:40) lost height from 3 m at H/h 0.45 (research/surf-profile)
   if (process.env.FLUME_SHOAL_DIAG) {
-    const T = 2.0, om = 2 * Math.PI / T, bedZ = (x) => 0.08 + (process.env.FLUME_SHOAL_FLAT ? 0 : 0.025) * x, cg = (h) => { const k = M.debug.waveNumber(om, h), kh = k * h; return 0.5 * (om / k) * (1 + 2 * kh / Math.sinh(2 * kh)); };
+    const long = !!process.env.FLUME_SHOAL_LONG, Lf = long ? 20 : 12, h0s = long ? 0.52 : 0.42, T = 2.0, om = 2 * Math.PI / T, bedZ = long ? ((x) => 0.02 + Math.max(0, x - 2) * 0.025) : ((x) => 0.08 + (process.env.FLUME_SHOAL_FLAT ? 0 : 0.025) * x), cg = (h) => { const k = M.debug.waveNumber(om, h), kh = k * h; return 0.5 * (om / k) * (1 + 2 * kh / Math.sinh(2 * kh)); };
     for (const Hs of (process.env.FLUME_SHOAL_H || '0.04,0.12').split(',').map(Number)) {
-      const rr = flume(12, 0.8, d1, (x, z) => (z < bedZ(x) ? 1 : 0)), nx = rr.nx;
-      await setup(rr, { type: 'wave', h0: 0.42, H: Hs, T, farEnd: process.env.FLUME_SHOAL_FLAT ? 'beach' : 'wall', absorb: true });
+      const rr = flume(Lf, long ? 0.8 : 0.8, d1, (x, z) => (z < bedZ(x) ? 1 : 0)), nx = rr.nx;
+      await setup(rr, { type: 'wave', h0: h0s, H: Hs, T, farEnd: process.env.FLUME_SHOAL_FLAT ? 'beach' : 'wall', absorb: true });
       M.particles = false; M.settle = 10;
       const e1 = new Float64Array(nx), e2 = new Float64Array(nx); let n = 0, next = 0;
-      while (M.t < 40) { M.frame(1 / 60, true); await M.device.queue.onSubmittedWorkDone(); await new Promise(res => setTimeout(res, 1));
-        if (M.t > 20 && M.t >= next) { next = M.t + 0.04; const e = await M.debug.read('eta'); for (let i = 0; i < nx; i++) { const v = e[i] > 0 ? e[i] : 0; e1[i] += v; e2[i] += v * v; } n++; } }
+      while (M.t < (long ? 60 : 40)) { M.frame(1 / 60, true); await M.device.queue.onSubmittedWorkDone(); await new Promise(res => setTimeout(res, 1));
+        if (M.t > (long ? 35 : 20) && M.t >= next) { next = M.t + 0.04; const e = await M.debug.read('eta'); for (let i = 0; i < nx; i++) { const v = e[i] > 0 ? e[i] : 0; e1[i] += v; e2[i] += v * v; } n++; } }
       M.particles = true;
       const H = (x) => { const i = Math.round(x / d1); return 2 * Math.SQRT2 * Math.sqrt(Math.max(e2[i] / n - (e1[i] / n) ** 2, 0)); };
-      const H1 = H(1), cg1 = cg(0.42 - bedZ(1));
+      const H1 = H(1), cg1 = cg(h0s - bedZ(1));
       let line = '';
-      for (let x = 1; x < 11.6; x += 1) { const h = 0.42 - bedZ(x), Hl = H1 * Math.sqrt(cg1 / cg(h)); line += ' ' + x.toFixed(0) + ' m (h ' + (h * 100).toFixed(0) + '): ' + (H(x) * 100).toFixed(1) + ' vs ' + (Hl * 100).toFixed(1) + (Hl / h > 0.8 ? '*' : '') + ';'; }
+      for (let x = 1; x < Lf - 0.4; x += 1) { const h = h0s - bedZ(x), Hl = H1 * Math.sqrt(cg1 / cg(h)); line += ' ' + x.toFixed(0) + ' m (h ' + (h * 100).toFixed(0) + '): ' + (H(x) * 100).toFixed(1) + ' vs ' + (Hl * 100).toFixed(1) + (Hl / h > 0.8 ? '*' : '') + ';'; }
       console.log('  shoaling H ' + (Hs * 100).toFixed(0) + ' cm (model vs linear, cm; * past H/h 0.8):' + line);
+      // where it breaks: the largest wave height along the slope, and H/h there
+      let ib = Math.round(2 / d1); for (let i = ib; i < nx - 20; i++) if (h0s - bedZ((i + 0.5) * d1) > 2 * d1 && H((i + 0.5) * d1) > H((ib + 0.5) * d1)) ib = i;
+      const xb = (ib + 0.5) * d1, hb = h0s - bedZ(xb);
+      console.log('  breaks near x ' + xb.toFixed(2) + ' m: H ' + (H(xb) * 100).toFixed(1) + ' cm in ' + (hb * 100).toFixed(1) + ' cm, H/h ' + (H(xb) / hb).toFixed(2) + ' (laboratory about 0.8-1; Ursell at the paddle ' + (Hs * (2 * Math.PI / M.debug.waveNumber(om, h0s - bedZ(0))) ** 2 / (h0s - bedZ(0)) ** 3).toFixed(1) + ')');
     }
   }
 
@@ -537,6 +541,52 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
       const at = (fr) => { const z = fr * hl; let best = prof[0]; for (const pp of prof) if (Math.abs(pp[0] - z) < Math.abs(best[0] - z)) best = pp; return best ? best[1] : 0; };
       console.log('  x ' + ((i + 0.5) * d1).toFixed(2) + ' m (breaker ' + (dxp >= 0 ? '+' : '') + dxp.toFixed(1) + ' m): depth ' + (hl * 100).toFixed(1) + ' cm, H ' + (H(i) * 100).toFixed(1) + ' cm; C (g/l, 2650 kg/m3) at 0.1/0.3/0.5/0.7 h: ' + [0.1, 0.3, 0.5, 0.7].map(fr => (at(fr) * 2650).toFixed(2)).join(' / ') + '; fit C0 ' + (C0 * 2650).toFixed(2) + ' g/l, Ls ' + (Ls * 100).toFixed(1) + ' cm');
     }
+  }
+
+  // diagnostic (only with FLUME_OW_DIAG): Otsuka & Watanabe 2012 (ICCE 33, read at the source) in the model:
+  // 0.6 m still water over a flat floor, then a 1:20 slope of 0.2 mm sand; regular 2.0 s waves broke as
+  // spilling breakers at Hb 13.7 cm, hb 14.1 cm (Table 1, case 3; the paddle height is not given, so set
+  // FLUME_OW_H until the model breaks there). Mean profiles at the break and every 0.4 m to the shore (they
+  // measured every 0.2 m) against Rattanapitikon & Shibayama 1994 (ICCE 24, read at the source): c = cr (r/z)^M, r = 100 d,
+  // M = ws / (0.04 u* + 0.144 (H^3 g/(4 T h))^(1/3)) for spilling breakers (Eqs. 7-8)
+  // As a check (slow, about 15 min: FLUME_ONLY=surfzone or FLUME_SLOW=1) with the paddle at 8.5 cm, which breaks
+  // at 14.4 cm in 17.1 cm (2026-11-30)
+  if (process.env.FLUME_OW_DIAG || ONLY.includes('surfzone') || process.env.FLUME_SLOW) {
+    const L = 20, zf = 0.02, x0 = 6, hS = 0.6, T = 2.0, Hp = +(process.env.FLUME_OW_H || 0.085), bedOf = (x) => zf + Math.max(0, x - x0) / 20;
+    const rr = setCls(flume(L, 0.9, d1, (x, z) => (z < zf ? 1 : z < bedOf(x) ? 4 : 0)), 0), nx = rr.nx, nz = rr.nz;
+    await setup(rr, { type: 'wave', h0: zf + hS, H: Hp, T, farEnd: 'wall', absorb: true, sediment: true, morfac: 1 });
+    M.particles = false; M.settle = 10;
+    const Tt = +(process.env.FLUME_OW_T || 60), e1 = new Float64Array(nx), e2 = new Float64Array(nx), en = new Float64Array(nx), us = new Float64Array(nx), eh = [], th = [], Cs = new Float64Array(nx * nz), Cn = new Float64Array(nx * nz);
+    let next = 0;
+    while (M.t < Tt) { M.frame(1 / 60, true); await M.device.queue.onSubmittedWorkDone(); await new Promise(res => setTimeout(res, 1));
+      if (M.t >= next && M.t > Tt / 2) { next = M.t + 0.05; const e = await M.debug.read('eta'), cs = await M.debug.read('cs'), f = await M.debug.read('f'), u = await M.debug.read('ust');
+        eh.push(Float32Array.from(e)); th.push(M.t);
+        for (let i = 0; i < nx; i++) if (e[i] > 0) { e1[i] += e[i]; e2[i] += e[i] * e[i]; en[i]++; us[i] += Math.abs(u[i]); }
+        for (let c = 0; c < nx * nz; c++) if (f[c] > 0.5) { Cs[c] += cs[3 * c] + cs[3 * c + 1] + cs[3 * c + 2]; Cn[c]++; } } }
+    M.particles = true;
+    const b = await readBed(), zb = (i) => b.zs[i] >= 0 ? b.zs[i] : bedOf((i + 0.5) * d1), hAt = (i) => zf + hS - zb(i);
+    // wave height per wave: crest minus trough in each period, the median over the waves (2 sqrt(2) sd assumes a
+    // sine and reads peaked waves near breaking low; the median ignores a spray spike)
+    const H = (i) => { const hs = []; for (let t0 = th[0]; t0 + T <= th[th.length - 1]; t0 += T) { let mx = -1, mn = 9; for (let j = 0; j < th.length; j++) if (th[j] >= t0 && th[j] < t0 + T && eh[j][i] > 0) { mx = Math.max(mx, eh[j][i]); mn = Math.min(mn, eh[j][i]); } if (mx > mn) hs.push(mx - mn); } hs.sort((a, c) => a - c); return hs.length ? hs[hs.length >> 1] : 0; };
+    let hp = ''; for (let x = 1; x < L - 1; x += 1) hp += ' ' + x + ':' + (H(Math.round(x / d1)) * 100).toFixed(1); console.log('  O&W: wave height (m: cm):' + hp);
+    let ib = Math.round(x0 / d1); for (let i = ib; i < nx - 5; i++) if (hAt(i) > 3 * d1 && H(i) > H(ib)) ib = i;
+    console.log('  O&W: paddle H ' + (Hp * 100).toFixed(1) + ' cm; breaks at x ' + ((ib + 0.5) * d1).toFixed(2) + ' m, H ' + (H(ib) * 100).toFixed(1) + ' cm in ' + (hAt(ib) * 100).toFixed(1) + ' cm (lab case 3: 13.7 in 14.1)');
+    const ws = M.debug.grainProps(0.0002).ws, r = 100 * 0.0002, rows = [];
+    for (let j = 0; j <= 12; j++) {
+      const i = ib + Math.round(0.4 * j / d1); if (i >= nx) break; const h = hAt(i); if (h < 3 * d1) break;
+      const prof = []; for (let k = 0; k < nz; k++) { const c = i + nx * k, z = (k + 0.5) * d1 - zb(i); if (z < r || z > 0.8 * h || !Cn[c]) continue; prof.push([z, Cs[c] / Cn[c]]); }
+      const pts = prof.filter(([, C]) => C > 1e-8); let Mm = NaN;
+      if (pts.length >= 3) { const X = pts.map(([z]) => Math.log(r / z)), Y = pts.map(([, C]) => Math.log(C)), n = X.length, mx = X.reduce((a, v) => a + v, 0) / n, my = Y.reduce((a, v) => a + v, 0) / n; Mm = X.reduce((a, v, q) => a + (v - mx) * (Y[q] - my), 0) / X.reduce((a, v) => a + (v - mx) ** 2, 0); }
+      const ust = en[i] ? us[i] / en[i] : 0, Hl = H(i), DB = Hl ** 3 * 9.81 / (4 * T * h), Mrs = ws / (0.04 * ust + 0.144 * Math.cbrt(DB));
+      const at = (z) => { let best = prof[0]; for (const pp of prof) if (Math.abs(pp[0] - z) < Math.abs(best[0] - z)) best = pp; return best ? best[1] * 2650 : 0; };
+      rows.push({ dx: 0.4 * j, c2: at(0.02), Mm, Mrs });
+      console.log('  x ' + ((i + 0.5) * d1).toFixed(2) + ' m (break +' + (0.4 * j).toFixed(1) + '): h ' + (h * 100).toFixed(1) + ' cm, H ' + (Hl * 100).toFixed(1) + ' cm, u* ' + (ust * 100).toFixed(1) + ' cm/s; C g/l at 2/4/6 cm: ' + [0.02, 0.04, 0.06].map(z => z < 0.8 * h ? at(z).toFixed(2) : '-').join('/') + '; profile exponent M model ' + Mm.toFixed(2) + ' vs R&S ' + Mrs.toFixed(2));
+    }
+    const ratioB = H(ib) / hAt(ib), peak = rows.reduce((a, q) => q.c2 > a.c2 ? q : a, rows[0]);
+    const mr = rows.filter(q => isFinite(q.Mm) && q.Mm > 0 && q.dx > 0 && q.c2 > 0.05).map(q => Math.log(q.Mm / q.Mrs)), gm = mr.length ? Math.exp(mr.reduce((a, v) => a + v, 0) / mr.length) : NaN;
+    check('surf zone (Otsuka & Watanabe 2012 case 3 in the model): breaks at H/h 0.7-1.05, suspended sand peaks shoreward of the break, profiles within a factor 3 of Rattanapitikon & Shibayama on average',
+      ratioB > 0.7 && ratioB < 1.05 && peak.dx > 0 && peak.dx <= 1.6 && gm > 1 / 3 && gm < 3,
+      'breaks at H ' + (H(ib) * 100).toFixed(1) + ' cm in ' + (hAt(ib) * 100).toFixed(1) + ' cm (H/h ' + ratioB.toFixed(2) + '; lab 13.7 in 14.1); peak ' + peak.c2.toFixed(2) + ' g/l at ' + peak.dx.toFixed(1) + ' m past the break; profile exponent model/formula ' + gm.toFixed(2) + ' (geometric mean of ' + mr.length + ')');
   }
 
   if (want('susmass')) {
