@@ -168,6 +168,30 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
 
   // 6. hydraulic jump below a sluice gate: the depth after the jump matches Belanger's conjugate
   //    depth for the measured depth before it
+  // diagnostic (only with FLUME_OUTLET_DIAG): how much of a long wave the river outlet sends back. A steady
+  // subcritical river (no jump); a 1 cm hump of water is dropped in at 3.5 m; it splits, the downstream half
+  // runs to the outlet; a gauge 1 m before the outlet sees it pass, and later anything reflected
+  if (process.env.FLUME_OUTLET_DIAG) {
+    const zb = 0.02, h = 0.165, q = 0.10, L = +(process.env.FLUME_OUTLET_L || 12), GD = +(process.env.FLUME_OUTLET_G || 2), rr = flume(L, 0.5, d1, (x, z) => (z < zb ? 4 : 0)), nx = rr.nx, nz = rr.nz;
+    await setup(rr, { type: 'river', h0: zb + h, q, hout: h });
+    const dt = stepFor(d1, 1.5); await M.debug.steps(Math.round(30 / dt), dt);
+    const ig = Math.round((L - GD) / d1), base = [];
+    for (let j = 0; j < 50; j++) { await M.debug.steps(Math.max(1, Math.round(0.02 / dt)), dt); base.push((await M.debug.read('eta'))[ig]); }
+    const b0 = base.reduce((a, v) => a + v, 0) / base.length;
+    const f = await M.debug.read('f'), e = await M.debug.read('eta'), a = 0.01, x0 = +(process.env.FLUME_OUTLET_X || 4), wdt = +(process.env.FLUME_OUTLET_W || 1.0);
+    for (let i = 0; i < nx; i++) { const x = (i + 0.5) * d1; if (Math.abs(x - x0) > wdt) continue; const add = a * Math.cos(Math.PI * (x - x0) / (2 * wdt)) ** 2, top = e[i] + add;
+      for (let k = 0; k < nz; k++) { const z0 = k * d1, z1 = z0 + d1; if (z1 <= e[i] || z0 >= top) continue; const c = i + nx * k; f[c] = Math.min(1, f[c] + (Math.min(z1, top) - Math.max(z0, e[i])) / d1); } }
+    M.debug.write('f', f);
+    const c = Math.sqrt(g * h), U = q / h, tIn = (L - GD - x0) / (c + U), ser = [];
+    for (let t = 0; t < tIn + GD / (c + U) + GD / (c - U) + 2.5; t += 0.02) { await M.debug.steps(Math.max(1, Math.round(0.02 / dt)), dt); ser.push([t, (await M.debug.read('eta'))[ig] - b0]); }
+    // incident: the largest rise around its arrival; reflected: the largest |departure| around its return
+    const win = (t0, t1) => ser.filter(([t]) => t >= t0 && t <= t1).map(([, v]) => v);
+    const tRef = tIn + GD / (c + U) + GD / (c - U);
+    const inc = Math.max(...win(tIn - 1.2, tIn + 1.2)), ref = win(tRef - 1.5, tRef + 1.5), refA = ref.reduce((m, v) => Math.abs(v) > Math.abs(m) ? v : m, 0);
+    console.log('  outlet: incident ' + (inc * 1000).toFixed(2) + ' mm at the gauge (t ' + tIn.toFixed(2) + ' s), back ' + (refA * 1000).toFixed(2) + ' mm (t ' + tRef.toFixed(2) + ' s): reflection ' + (refA / inc).toFixed(2) + ' (base noise sd ' + (Math.sqrt(base.reduce((s2, v) => s2 + (v - b0) ** 2, 0) / base.length) * 1000).toFixed(2) + ' mm)');
+    console.log('  series (s, mm): ' + ser.filter((_, j) => j % 5 === 0).map(([t, v]) => t.toFixed(1) + ':' + (v * 1000).toFixed(1)).join(' '));
+  }
+
   // diagnostic (only with FLUME_JUMPS_DIAG): the jump's roller against laboratory data (2026-11-29, read at
   // the source): roller length Lr/y1 = 6 (Fr1 - 1) (Wang & Chanson 2015 J. Hydraul. Eng. Eq. 4, 1.5 < Fr1 < 8.5;
   // Hu & Chanson 2024 measured 0.675 m at Fr1 2.6, y1 7.2 cm); peak surface fluctuation eta'/y1 =
@@ -176,7 +200,7 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
   // 0.3 near the toe falling fast downstream (Chachereau & Chanson 2010 Fig. 4 at Fr1 3.8): no large cavities
   if (process.env.FLUME_JUMPS_DIAG) {
     const zb = 0.02, h1 = 0.04, q = 0.10, Fr = q / (h1 * Math.sqrt(g * h1)), h2 = h1 / 2 * (Math.sqrt(1 + 8 * Fr * Fr) - 1);
-    const rr = flume(8, 0.5, d1, (x, z) => (z < zb ? 4 : (x < 0.1 && z > zb + h1) ? 1 : 0)), nx = rr.nx, nz = rr.nz;
+    const rr = flume(+(process.env.FLUME_JUMPS_L || 8), 0.5, d1, (x, z) => (z < zb ? 4 : (x < 0.1 && z > zb + h1) ? 1 : 0)), nx = rr.nx, nz = rr.nz;
     await setup(rr, { type: 'river', h0: zb + h1, q, hout: 0.85 * h2 });
     const dt = stepFor(d1, 3.5); await M.debug.steps(Math.round(+(process.env.FLUME_JUMPS_SPIN || 30) / dt), dt);
     const T = +(process.env.FLUME_JUMPS_T || 20), every = 0.05, ns = Math.round(T / every);
@@ -186,7 +210,7 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
       await M.debug.steps(Math.max(1, Math.round(every / dt)), dt);
       const e = await M.debug.read('eta'), f = await M.debug.read('f');
       const row = new Float32Array(nx); for (let i = 0; i < nx; i++) { const v = e[i] > 0 ? e[i] - zb : 0; s1[i] += v; s2[i] += v * v; row[i] = v; } hist.push(row);
-      // air under the surface between 4 and 7 m: open to the sky or closed (flood from the top row)
+      // air under the surface between 4 and 7 m (FLUME_JUMPS_L: a longer flume, to see what the outlet does): open to the sky or closed (flood from the top row)
       if (j % 4 === 0) { const open = new Uint8Array(nx * nz), st = []; for (let i = 0; i < nx; i++) { const c = i + nx * (nz - 1); if (f[c] < 0.5) { open[c] = 1; st.push(c); } }
         while (st.length) { const c = st.pop(), i = c % nx, k = (c / nx) | 0; for (const [ii, kk] of [[i-1,k],[i+1,k],[i,k-1],[i,k+1]]) { if (ii < 0 || kk < 0 || ii >= nx || kk >= nz) continue; const n = ii + nx * kk; if (!open[n] && !solid[n] && f[n] < 0.5) { open[n] = 1; st.push(n); } } }
         for (let i = Math.round(4 / d1); i < Math.round(7 / d1); i++) { const top = e[i]; if (top <= 0) continue; for (let k = 0; k < nz; k++) { const z = (k + 0.5) * d1; if (z < zb || z > top) continue; const c = i + nx * k; if (solid[c]) continue; nWet++; if (f[c] < 0.5) { nAir++; if (!open[c]) nCav++; } } } }

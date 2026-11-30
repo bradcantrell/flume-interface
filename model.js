@@ -587,7 +587,7 @@ fn cut(s:f32) -> f32 { return select(1.0 + s, s, s > 0.0); }
     // the sediment's cells follow the bed: a cell holds sediment (sedm) when its centre is under the bed
     // surface, inside the erodible zone; new sediment records its mix, the time it was laid down, and
     // its roughness. What the water sees of the bed is bedCells' business (cut cells).
-    sedCells: K([['sedm', 'u'], ['bed', 'f'], ['cell', 'f'], ['colx', 'f'], ['tb', 'f'], ['ks', 'f'], ['cs', 'f'], ['SP', 'U']], `if (c >= prm.nx*prm.nz) {return;}
+    sedCells: K([['sedm', 'u'], ['bed', 'f'], ['cell', 'f'], ['colx', 'f'], ['tb', 'f'], ['ks', 'f'], ['cs', 'f'], ['th', 'f'], ['SP', 'U']], `if (c >= prm.nx*prm.nz) {return;}
       if (spv(13u) < 0.5) { return; }
       let N = prm.nx; let i = c % N; let k = c / N; let z = bed[3u*(i)]; if (z < 0.0) { return; }
       let zc = (f32(k) + 0.5)*prm.dx;
@@ -604,6 +604,10 @@ fn cut(s:f32) -> f32 { return select(1.0 + s, s, s > 0.0); }
         }
         cell[4u*c] = m.x; cell[4u*c+1u] = m.y; cell[4u*c+2u] = m.z; cell[4u*c+3u] = tb[0]*spv(9u);
         ks[c] = 2.5*(m.x*spv(0u) + m.y*spv(1u) + m.z*spv(2u));
+        // the sand this cell held in suspension moves to the cell above (it was deleted, a leak that grew
+        // with the suspension, audit I5); amounts follow the cells' open volumes
+        if (k + 1u < prm.nz) { let ca = c + N; let r = th[c]/max(th[ca], 0.05);
+          cs[3u*ca] += cs[3u*c]*r; cs[3u*ca+1u] += cs[3u*c+1u]*r; cs[3u*ca+2u] += cs[3u*c+2u]*r; }
         cs[3u*c] = 0.0; cs[3u*c+1u] = 0.0; cs[3u*c+2u] = 0.0;
       } else if (!want && isS) {
         // the half cell of sediment left under the surface merges into the new top cell below
@@ -1785,7 +1789,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       plantBend: D('plantBend', P0, [B.u, B.pl, B.pf, B.po], nx),
       susAdv: D('susAdv', P0, [B.u, B.w, B.typ, B.cs, B.cs2, B.bed, B.eta, B.cg, SPU], N, { WBL: M.wbl === false ? 0 : 1 }),
       susBed: D('susBed', P0, [B.typ, B.bed, B.cell, B.cs, B.colx, B.ust, B.ustK, B.th, SPU], nx),
-      sedCells: D('sedCells', P0, [B.sedm, B.bed, B.cell, B.colx, B.tb, B.ks, B.cs, SPU], N),
+      sedCells: D('sedCells', P0, [B.sedm, B.bed, B.cell, B.colx, B.tb, B.ks, B.cs, B.th, SPU], N),
       colWater: D('colWater', P0, [B.f, B.th, B.sf, B.bed, SPU], nx, { CLOSE: CUT.close }),
       bedCells: D('bedCells', P0, [B.solid, B.sf, B.bed, B.f, B.cs, B.th, B.ks, B.sf0, SPU], N, { CLOSE: CUT.close, CUTB: M.cutCells === false ? 0 : 1 }),
       macU: D('macU', P0, [B.u, B.w, B.u2, B.uM, B.typ, B.th], NU, ADVC()), macW: D('macW', P0, [B.u, B.w, B.w2, B.wM, B.typ, B.th], NW, ADVC()),
