@@ -37,6 +37,21 @@
   const NU_WATER = 1e-6;     // m2/s
   const CS_SMAG = 0.17;      // Smagorinsky constant
   const CS_ROLL = 0.17;      // ... within two cells of air (stage 9: tuned against the jump roller)
+  // k-omega (stage 10): limiter coefficients, buoyancy coefficient, floors for k (m2/s2) and omega (1/s)
+  // diffU/diffW in k-omega mode take the eddy viscosity on each face (the mean of the two velocity cells):
+  // nu times the Laplacian with a viscosity varying in height is not d/dz(nu du/dz), and for a log profile
+  // it is a spurious braking -u*^2/z through the whole depth (the river lost 6 times its bed friction)
+  const FU = 'fn fu(nu:f32, a:f32, b:f32) -> f32 { if (FS0 == 0u) { return 1.0; } return 0.5*(nu + prm.nu + 0.5*(a + b))/nu; }\n';
+  const KWC = 'const KW_L1: f32 = 0.2;\nconst KW_L2: f32 = 0.05;\noverride KW_AB: f32 = 1.36;\nconst KW_K0: f32 = 1e-8;\nconst KW_W0: f32 = 0.05;\n';
+  // velocity gradients at a cell centre: (p0 = 2 S_ij S_ij, p_Omega = 2 Omega_ij Omega_ij), as the Smagorinsky kernel takes them
+  const KWG = `fn grads(i:u32, k:u32) -> vec2f { let N = prm.nx; let W = prm.nx + 1u; let dx = prm.dx;
+  let dudx = (u[i+1u+W*k] - u[i+W*k])/dx; let dwdz = (w[i+N*(k+1u)] - w[i+N*k])/dx;
+  let kd = select(k, k - 1u, k > 0u); let ku = min(k + 1u, prm.nz - 1u); let id = select(i, i - 1u, i > 0u); let iu = min(i + 1u, prm.nx - 1u);
+  let ucu = 0.5*(u[i+W*ku] + u[i+1u+W*ku]); let ucd = 0.5*(u[i+W*kd] + u[i+1u+W*kd]);
+  let wcr = 0.5*(w[iu+N*k] + w[iu+N*(k+1u)]); let wcl = 0.5*(w[id+N*k] + w[id+N*(k+1u)]);
+  let dudz = (ucu - ucd)/(f32(ku - kd)*dx + 1e-9); let dwdx = (wcr - wcl)/(f32(iu - id)*dx + 1e-9);
+  return vec2f(2.0*dudx*dudx + 2.0*dwdz*dwdz + (dudz + dwdx)*(dudz + dwdx), (dudz - dwdx)*(dudz - dwdx)); }
+`;
   const POROUS_ALPHA = 1000, POROUS_BETA = 1.1;     // van Gent (1995) coefficients
   const GRAIN_D = [0.0002, 0.001, 0.01];            // m: fine sand, coarse sand, gravel (as the interface's GRAIN)
   const SED = { s: 2.65, porosity: 0.4, repose: 32, slope: 1.5 };   // quartz; angle of repose in degrees
@@ -1217,6 +1232,72 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
           if (ii >= 0 && kk >= 0 && ii < i32(prm.nx) && kk < i32(prm.nz) && typ[u32(ii) + N*u32(kk)] == 2u) { nearAir = true; } } }
         if (nearAir) { cs = CS_ROLL; } }
       nt[c] = min(cs*cs*dx*dx*S, 0.2*dx*dx/prm.dt);`, 'override CS_ROLL: f32 = 0.17;\n'),
+    // ── k-omega turbulence (stage 10, 2026-11-30; on with M.komega) ──
+    // Larsen & Fuhrman 2018 (J. Fluid Mech. 853, read at the source): Wilcox (2006) k-omega with the stress
+    // limiter (2.34) and their stabilising limiter (2.35), buoyancy production (2.7), constants alpha 0.52,
+    // beta 0.0708 (2D), beta* 0.09, sigma 0.5, sigma* 0.6, sigma_do 0.125, alpha_b* 1.36, lambda1 0.2,
+    // lambda2 0.05. In 2D the roller's eddies cannot break up across the width, so Smagorinsky left it far too
+    // lively (research/fix-stage9); a RANS closure models that turbulence instead of resolving it.
+    // kw: transport of k and omega (upwind advection, explicit diffusion, decay implicit); kwWall: log-law
+    // values in the first cell at the bed and walls; kwNut: nu_T = k / omega-tilde into nt.
+    kw: K([['u', 'f'], ['w', 'f'], ['typ', 'u'], ['tk', 'f'], ['tw', 'f'], ['tk2', 'f'], ['tw2', 'f'], ['f', 'f']], `if (c >= prm.nx*prm.nz) {return;}
+      let N = prm.nx; let W = prm.nx + 1u; let i = c % N; let k = c / N; let dx = prm.dx;
+      if (typ[c] != 1u) { tk2[c] = KW_K0; tw2[c] = KW_W0; return; }
+      let kc = tk[c]; let wc = tw[c];
+      let uc = 0.5*(u[i+W*k] + u[i+1u+W*k]); let wv = 0.5*(w[i+N*k] + w[i+N*(k+1u)]);
+      let g = grads(i, k); let p0 = g.x; let pO = g.y;
+      // buoyancy: the water fraction's vertical gradient (rho_w f + rho_a (1 - f)); N^2 = -(g/rho) d rho/dz
+      let fd = select(f[c], f[c-N], k > 0u); let fu = select(f[c], f[c+N], k + 1u < prm.nz);
+      let rho = 1000.0*f[c] + 1.2*(1.0 - f[c]); let N2 = -prm.g/max(rho, 1.2)*998.8*(fu - fd)/(f32(select(1u, 2u, k > 0u && k + 1u < prm.nz))*dx);
+      let pb = KW_AB*N2;
+      let wtt = max(wc, KW_L1*sqrt(max(p0 - pb, 0.0)/0.09));
+      let wt = max(max(wtt, KW_L2*(0.0708/(0.09*0.52))*(p0/(pO + 1e-12))*wc), KW_W0);
+      let nuT = kc/wt;
+      // upwind advection and diffusion with face eddy viscosities; neighbours that are not water give no flux
+      var advK = 0.0; var advW = 0.0; var difK = 0.0; var difW = 0.0; var dkdx = 0.0; var dkdz = 0.0; var dwdx = 0.0; var dwdz = 0.0;
+      for (var q = 0u; q < 4u; q++) {
+        var ok = false; var cn = c; var vel = 0.0; var sgn = 1.0;
+        if (q == 0u && i > 0u) { cn = c - 1u; vel = u[i+W*k]; sgn = -1.0; ok = true; }
+        if (q == 1u && i + 1u < N) { cn = c + 1u; vel = u[i+1u+W*k]; ok = true; }
+        if (q == 2u && k > 0u) { cn = c - N; vel = w[i+N*k]; sgn = -1.0; ok = true; }
+        if (q == 3u && k + 1u < prm.nz) { cn = c + N; vel = w[i+N*(k+1u)]; ok = true; }
+        // the river's inlet: what comes in carries the first column's turbulence (zero gradient; with none it
+        // came in laminar and the flume never reached a developed flow, 2026-11-30)
+        if (q == 0u && i == 0u && prm.mode < 0.5) { let vi = -u[W*k]; if (vi < 0.0) { advK += vi*kc; advW += vi*wc; } continue; }
+        if (!ok || typ[cn] != 1u) { continue; }
+        let kn = tk[cn]; let wn = tw[cn]; let vo = vel*sgn;          // outward velocity through this face
+        advK += select(vo*kc, vo*kn, vo < 0.0); advW += select(vo*wc, vo*wn, vo < 0.0);
+        let nf = 0.5*(nuT + tk[cn]/max(tw[cn], 1e-9));
+        difK += (prm.nu + 0.6*nf)*(kn - kc); difW += (prm.nu + 0.5*nf)*(wn - wc);
+        if (q < 2u) { dkdx += 0.5*sgn*(kn - kc); dwdx += 0.5*sgn*(wn - wc); } else { dkdz += 0.5*sgn*(kn - kc); dwdz += 0.5*sgn*(wn - wc); }
+      }
+      let cap = 0.2*dx*dx/prm.dt;
+      difK = difK*min(1.0, cap/max(prm.nu + 0.6*nuT, 1e-12)); difW = difW*min(1.0, cap/max(prm.nu + 0.5*nuT, 1e-12));
+      let cross = dkdx*dwdx + dkdz*dwdz;
+      let sd = select(0.0, 0.125, cross > 0.0)*cross/(dx*dx)/max(wc, 1e-9);
+      let Pk = (p0 - pb)*nuT; let Pw = 0.52*(wc/max(wtt, KW_W0))*p0;
+      let kn2 = (kc + prm.dt*(Pk + (difK - advK*dx)/(dx*dx)))/(1.0 + prm.dt*0.09*wc);
+      let wn2 = (wc + prm.dt*(Pw + sd + (difW - advW*dx)/(dx*dx)))/(1.0 + prm.dt*0.0708*wc);
+      tk2[c] = max(kn2, KW_K0); tw2[c] = max(wn2, KW_W0);`, KWC + KWG),
+    kwWall: K([['typ', 'u'], ['tk', 'f'], ['tw', 'f'], ['usw', 'f'], ['u', 'f'], ['w', 'f']], `if (c >= prm.nx*prm.nz) {return;}
+      let N = prm.nx; let W = prm.nx + 1u; let i = c % N; let k = c / N; let dx = prm.dx;
+      if (typ[c] != 1u) { return; }
+      let bed = k > 0u && typ[c-N] == 0u; let side = (i > 0u && typ[c-1u] == 0u) || (i + 1u < N && typ[c+1u] == 0u) || (k + 1u < prm.nz && typ[c+N] == 0u);
+      if (!bed && !side) { return; }
+      var us = 0.0; var y = 0.5*dx;
+      if (bed) { us = usw[3u*i]; y = max((f32(k) + 0.5)*dx - usw[3u*i + 1u], 0.25*dx); }
+      if (!bed || us <= 0.0) { let uc = 0.5*(u[i+W*k] + u[i+1u+W*k]); let wv = 0.5*(w[i+N*k] + w[i+N*(k+1u)]); us = 0.41*length(vec2f(uc, wv))/log(max(30.0*y/0.0005, 2.0)); }
+      // log-law values: k = u*^2 / sqrt(beta*), omega = u* / (sqrt(beta*) kappa y)
+      tk[c] = max(us*us/0.3, KW_K0); tw[c] = max(us/(0.3*0.41*y), KW_W0);`, KWC),
+    kwNut: K([['u', 'f'], ['w', 'f'], ['typ', 'u'], ['tk', 'f'], ['tw', 'f'], ['f', 'f'], ['nt', 'f']], `if (c >= prm.nx*prm.nz) {return;}
+      let N = prm.nx; let i = c % N; let k = c / N; let dx = prm.dx;
+      if (typ[c] != 1u) { nt[c] = 0.0; return; }
+      let g = grads(i, k); let p0 = g.x; let pO = g.y; let wc = tw[c];
+      let fd = select(f[c], f[c-N], k > 0u); let fu = select(f[c], f[c+N], k + 1u < prm.nz);
+      let rho = 1000.0*f[c] + 1.2*(1.0 - f[c]); let N2 = -prm.g/max(rho, 1.2)*998.8*(fu - fd)/(f32(select(1u, 2u, k > 0u && k + 1u < prm.nz))*dx);
+      let wtt = max(wc, KW_L1*sqrt(max(p0 - KW_AB*N2, 0.0)/0.09));
+      let wt = max(max(wtt, KW_L2*(0.0708/(0.09*0.52))*(p0/(pO + 1e-12))*wc), KW_W0);
+      nt[c] = min(tk[c]/wt, 0.2*dx*dx/prm.dt);`, KWC + KWG),
     wallUst: K([['u', 'f'], ['f', 'f'], ['solid', 'u'], ['ks', 'f'], ['eta', 'f'], ['usw', 'f'], ['w', 'f'], ['th', 'f']], `let i = c; if (i >= prm.nx) {return;}
       let N = prm.nx; let W = prm.nx + 1u; let dx = prm.dx;
       var kb = 0u; while (kb < prm.nz && solid[i + N*kb] != 0u) { kb++; }
@@ -1255,22 +1336,22 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
       var lap = 0.0; let uc = u[c];
       let kcap = 0.2*prm.dx*prm.dx/prm.dt; let tu = 0.5*(th[cl] + th[cr]); let gmax = max(kcap/nu, 1.0);
       // a neighbour face that is closed (a cut cell's wall) is left out like a solid cell's
-      if (i > 1u && typ[i-2u+N*k] != 0u && AU[c-1u] > 0.0) { let tn = 0.5*(th[cl-1u] + th[cl]); lap += min(0.5*(AU[c-1u] + AU[c]), gmax*min(tu, tn))*(u[c-1u] - uc); }
-      if (i < prm.nx-1u && typ[i+1u+N*k] != 0u && AU[c+1u] > 0.0) { let tn = 0.5*(th[cr] + th[cr+1u]); lap += min(0.5*(AU[c] + AU[c+1u]), gmax*min(tu, tn))*(u[c+1u] - uc); }
+      if (i > 1u && typ[i-2u+N*k] != 0u && AU[c-1u] > 0.0 && !(FS0 == 1u && typ[i-2u+N*k] != 1u && l != 1u)) { let tn = 0.5*(th[cl-1u] + th[cl]); lap += fu(nu, nt[cl-1u], nt[cl])*min(0.5*(AU[c-1u] + AU[c]), gmax*min(tu, tn))*(u[c-1u] - uc); }
+      if (i < prm.nx-1u && typ[i+1u+N*k] != 0u && AU[c+1u] > 0.0 && !(FS0 == 1u && typ[i+1u+N*k] != 1u && r != 1u)) { let tn = 0.5*(th[cr] + th[cr+1u]); lap += fu(nu, nt[cr], nt[cr+1u])*min(0.5*(AU[c] + AU[c+1u]), gmax*min(tu, tn))*(u[c+1u] - uc); }
       var ext = 0.0;
-      if (k > 0u && typ[cl-N] != 0u && typ[cr-N] != 0u && AU[c-W] > 0.0) {
+      if (k > 0u && typ[cl-N] != 0u && typ[cr-N] != 0u && AU[c-W] > 0.0 && !(FS0 == 1u && typ[cl-N] != 1u && typ[cr-N] != 1u)) {
         let tn = 0.5*(th[cl-N] + th[cr-N]); let a = 0.5*(AW[cl] + AW[cr]); let tm = min(tu, tn); let g = a/(0.5*(tu + tn)); let z = f32(k)*prm.dx;
-        lap += min(g, gmax*tm)*(u[c-W] - uc);
+        lap += fu(nu, nt[cl-N], nt[cr-N])*min(g, gmax*tm)*(u[c-W] - uc);
         var kk = 0.5*(kpar(i-1u, z) + kpar(i, z))*g;
         if (tn < 1.0) { kk = 0.5*(kq(i-1u, z) + kq(i, z))*a*prm.dx/log(2.0 + tu/tn); }
         ext += min(kk, kcap*tm)*(u[c-W] - uc); }
-      if (k < prm.nz-1u && typ[cl+N] != 0u && typ[cr+N] != 0u && AU[c+W] > 0.0) {
+      if (k < prm.nz-1u && typ[cl+N] != 0u && typ[cr+N] != 0u && AU[c+W] > 0.0 && !(FS0 == 1u && typ[cl+N] != 1u && typ[cr+N] != 1u)) {
         let tn = 0.5*(th[cl+N] + th[cr+N]); let a = 0.5*(AW[cl+N] + AW[cr+N]); let tm = min(tu, tn); let g = a/(0.5*(tu + tn)); let z = f32(k+1u)*prm.dx;
-        lap += min(g, gmax*tm)*(u[c+W] - uc);
+        lap += fu(nu, nt[cl+N], nt[cr+N])*min(g, gmax*tm)*(u[c+W] - uc);
         var kk = 0.5*(kpar(i-1u, z) + kpar(i, z))*g;
         if (tu < 1.0) { kk = 0.5*(kq(i-1u, z) + kq(i, z))*a*prm.dx/log(2.0 + tn/tu); }
         ext += min(kk, kcap*tm)*(u[c+W] - uc); }
-      o[c] = uc + prm.dt*(nu*lap + KPAR*ext)/(prm.dx*prm.dx)/tu;`, 'override KPAR: f32 = 1.0;\nfn kpar(i:u32, z:f32) -> f32 { let h = usw[3u*i + 2u]; let zz = z - usw[3u*i + 1u]; if (zz <= 0.0 || zz >= h) { return 0.0; } return 0.41*usw[3u*i]*zz*(1.0 - zz/h); }\n// the same mixing without its height above the bed: kappa u* (1 - z/h)\nfn kq(i:u32, z:f32) -> f32 { let h = usw[3u*i + 2u]; let zz = z - usw[3u*i + 1u]; if (zz <= 0.0 || zz >= h) { return 0.0; } return 0.41*usw[3u*i]*(1.0 - zz/h); }\n'),
+      o[c] = uc + prm.dt*(nu*lap + KPAR*ext)/(prm.dx*prm.dx)/tu;`, 'override KPAR: f32 = 1.0;\noverride FS0: u32 = 0u;   // 1 (k-omega): no eddy stress across the free surface, and the viscosity taken on each face\n' + FU + 'fn kpar(i:u32, z:f32) -> f32 { let h = usw[3u*i + 2u]; let zz = z - usw[3u*i + 1u]; if (zz <= 0.0 || zz >= h) { return 0.0; } return 0.41*usw[3u*i]*zz*(1.0 - zz/h); }\n// the same mixing without its height above the bed: kappa u* (1 - z/h)\nfn kq(i:u32, z:f32) -> f32 { let h = usw[3u*i + 2u]; let zz = z - usw[3u*i + 1u]; if (zz <= 0.0 || zz >= h) { return 0.0; } return 0.41*usw[3u*i]*(1.0 - zz/h); }\n'),
     diffW: K([['w', 'f'], ['typ', 'u'], ['nt', 'f'], ['o', 'f'], ['AW', 'f'], ['AU', 'f'], ['th', 'f']], `let N = prm.nx; if (c >= N*(prm.nz+1u)) {return;} let i = c % N; let k = c / N; let W = prm.nx+1u;
       if (k == 0u || k == prm.nz) { o[c] = w[c]; return; }
       let cb = i+N*(k-1u); let ct = i+N*k; let b = typ[cb]; let t = typ[ct];
@@ -1278,11 +1359,11 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
       let nu = prm.nu + 0.5*(nt[cb] + nt[ct]);
       var lap = 0.0; let wc = w[c];
       let tw = 0.5*(th[cb] + th[ct]); let gmax = max(0.2*prm.dx*prm.dx/prm.dt/nu, 1.0);
-      if (k > 1u && typ[cb-N] != 0u && AW[c-N] > 0.0) { let tn = 0.5*(th[cb-N] + th[cb]); lap += min(0.5*(AW[c-N] + AW[c]), gmax*min(tw, tn))*(w[c-N] - wc); }
-      if (k < prm.nz-1u && typ[ct+N] != 0u && AW[c+N] > 0.0) { let tn = 0.5*(th[ct] + th[ct+N]); lap += min(0.5*(AW[c] + AW[c+N]), gmax*min(tw, tn))*(w[c+N] - wc); }
-      if (i > 0u && typ[cb-1u] != 0u && typ[ct-1u] != 0u && AW[c-1u] > 0.0) { let tn = 0.5*(th[cb-1u] + th[ct-1u]); lap += min(0.5*(AU[i+W*(k-1u)] + AU[i+W*k]), gmax*min(tw, tn))*(w[c-1u] - wc); }
-      if (i < N-1u && typ[cb+1u] != 0u && typ[ct+1u] != 0u && AW[c+1u] > 0.0) { let tn = 0.5*(th[cb+1u] + th[ct+1u]); lap += min(0.5*(AU[i+1u+W*(k-1u)] + AU[i+1u+W*k]), gmax*min(tw, tn))*(w[c+1u] - wc); }
-      o[c] = wc + prm.dt*nu*lap/(prm.dx*prm.dx)/tw;`),
+      if (k > 1u && typ[cb-N] != 0u && AW[c-N] > 0.0 && !(FS0 == 1u && typ[cb-N] != 1u && b != 1u)) { let tn = 0.5*(th[cb-N] + th[cb]); lap += fu(nu, nt[cb-N], nt[cb])*min(0.5*(AW[c-N] + AW[c]), gmax*min(tw, tn))*(w[c-N] - wc); }
+      if (k < prm.nz-1u && typ[ct+N] != 0u && AW[c+N] > 0.0 && !(FS0 == 1u && typ[ct+N] != 1u && t != 1u)) { let tn = 0.5*(th[ct] + th[ct+N]); lap += fu(nu, nt[ct], nt[ct+N])*min(0.5*(AW[c] + AW[c+N]), gmax*min(tw, tn))*(w[c+N] - wc); }
+      if (i > 0u && typ[cb-1u] != 0u && typ[ct-1u] != 0u && AW[c-1u] > 0.0 && !(FS0 == 1u && typ[cb-1u] != 1u && typ[ct-1u] != 1u)) { let tn = 0.5*(th[cb-1u] + th[ct-1u]); lap += fu(nu, nt[cb-1u], nt[ct-1u])*min(0.5*(AU[i+W*(k-1u)] + AU[i+W*k]), gmax*min(tw, tn))*(w[c-1u] - wc); }
+      if (i < N-1u && typ[cb+1u] != 0u && typ[ct+1u] != 0u && AW[c+1u] > 0.0 && !(FS0 == 1u && typ[cb+1u] != 1u && typ[ct+1u] != 1u)) { let tn = 0.5*(th[cb+1u] + th[ct+1u]); lap += fu(nu, nt[cb+1u], nt[ct+1u])*min(0.5*(AU[i+1u+W*(k-1u)] + AU[i+1u+W*k]), gmax*min(tw, tn))*(w[c+1u] - wc); }
+      o[c] = wc + prm.dt*nu*lap/(prm.dx*prm.dx)/tw;`, 'override FS0: u32 = 0u;\n' + FU),
     // implicit drag: porous (Darcy-Forchheimer) and plants (cell arrays A, B per direction),
     // plus log-law friction on faces that run along a wall: u /= 1 + dt (A + B |u|)
     // A cut cell holds its piece of wall inside it: its friction goes by the wall's length in the velocity
@@ -1741,7 +1822,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     if (M.S) for (const b of M.S.all) b.destroy();
     const { nx, nz } = grid, N = nx * nz, NU = (nx + 1) * nz, NW = nx * (nz + 1);
     const B = {
-      f: buf(N), f0: buf(N), solid: buf(N), typ: buf(N), sky: buf(N),
+      f: buf(N), f0: buf(N), solid: buf(N), typ: buf(N), sky: buf(N), tk: buf(N), tw: buf(N), tk2: buf(N), tw2: buf(N),
       u: buf(NU), u2: buf(NU), uvA: buf(NU), uvB: buf(NU), w: buf(NW), w2: buf(NW), wvA: buf(NW), wvB: buf(NW),
       flx: buf(Math.max(NU, NW)), p: buf(N), r: buf(N), z: buf(N), s: buf(N), q: buf(N), tmp: buf(N), nt: buf(N), dgX: buf(2 * N), dgZ: buf(2 * N), ks: buf(N), BU: buf(NU), BW: buf(NW), uM: buf(NU), wM: buf(NW),
       bed: buf(3 * nx), cell: buf(4 * N), colx: buf(6 * nx), qc: buf(3 * nx), qb: buf(3 * (nx + 1)), ust: buf(nx), ustK: buf(nx), usw: buf(3 * nx), pl: buf(5 * nx), pf: buf(N), po: buf(2 * nx), dye: buf(N), dye2: buf(N), P: buf(8 * (Math.max(3000, Math.min(20000, Math.round(N / 10))) + 16000)), PS: buf(8 * Math.max(20000, Math.min(150000, Math.round(N * 0.6)))), CB: buf(4 * COMB.S * COMB.M), WB: buf(4 * WIRE.W * WIRE.R * WIRE.K), cs: buf(3 * N), cs2: buf(3 * N),
@@ -1831,7 +1912,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       colQ: D('colQ', P0, [B.u, B.f, B.solid, B.eta, B.egl, B.AU, B.th], nx),
       speed: D('speed', P0, [B.u, B.w, B.typ, B.tmp], N),
       nut: D('nut', P0, [B.u, B.w, B.typ, B.nt], N, { CS_ROLL: M.csRoll || CS_ROLL }),
-      wallUst: D('wallUst', P0, [B.u, B.f, B.solid, B.ks, B.eta, B.usw, B.w, B.th], nx), diffU: D('diffU', P0, [B.u, B.typ, B.nt, B.u2, B.usw, B.AU, B.AW, B.th], NU, { KPAR: M.kpar != null ? M.kpar : KPAR_DEFAULT }), diffW: D('diffW', P0, [B.w, B.typ, B.nt, B.w2, B.AW, B.AU, B.th], NW),
+      kw: D('kw', P0, [B.u, B.w, B.typ, B.tk, B.tw, B.tk2, B.tw2, B.f], N, { KW_AB: M.kwAb != null ? M.kwAb : 1.36 }), kwWall: D('kwWall', P0, [B.typ, B.tk, B.tw, B.usw, B.u, B.w], N, { KW_AB: 1.36 }), kwNut: D('kwNut', P0, [B.u, B.w, B.typ, B.tk, B.tw, B.f, B.nt], N, { KW_AB: M.kwAb != null ? M.kwAb : 1.36 }),
+      wallUst: D('wallUst', P0, [B.u, B.f, B.solid, B.ks, B.eta, B.usw, B.w, B.th], nx), diffU: D('diffU', P0, [B.u, B.typ, B.nt, B.u2, B.usw, B.AU, B.AW, B.th], NU, { KPAR: (M.komega && !M.komegaKpar) ? 0 : (M.kpar != null ? M.kpar : KPAR_DEFAULT), FS0: M.komega ? 1 : 0 }), diffW: D('diffW', P0, [B.w, B.typ, B.nt, B.w2, B.AW, B.AU, B.th], NW, { FS0: M.komega ? 1 : 0 }),
       dragU: D('dragU', P0, [B.u, B.solid, B.dgX, B.ks, B.BU, B.pf, B.th, B.geo], NU), dragW: D('dragW', P0, [B.w, B.solid, B.dgZ, B.ks, B.BW, B.th, B.geo], NW),
       redVol: D('red', P0, [B.tmp, B.part], N, { OP: 0 }, 256), finVol: D('fin', P0, [B.part, B.scal], 256, { SLOT: 6, OP: 0 }, 256),
       redMax: D('red', P0, [B.tmp, B.part], N, { OP: 1 }, 256), finMax: D('fin', P0, [B.part, B.scal], 256, { SLOT: 7, OP: 1 }, 256),
@@ -2008,6 +2090,8 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
     { const ce = M.device.createCommandEncoder();
       for (const n of ['cs', 'cs2', 'dye2', 'nt', 'u2', 'w2', 'uvA', 'uvB', 'wvA', 'wvB', 'uM', 'wM', 'flx', 'p', 'ust', 'ustK', 'qc', 'qb']) if (B[n]) ce.clearBuffer(B[n]);
       q.submit([ce.finish()]); }
+    // k-omega starts at its floors (k 1e-8 m2/s2, omega 0.05 /s: nu_T 2e-7, a quiet flume)
+    for (const [n, v0] of [['tk', 1e-8], ['tw', 0.05], ['tk2', 1e-8], ['tw2', 0.05]]) if (B[n]) q.writeBuffer(B[n], 0, new Float32Array(N).fill(v0));
     // the start volume, with each cell's open share (cut cells in the surface row are refilled by fillCut below: a hair off here)
     let v = 0; const sfh = M.sfHost; for (let c = 0; c < N; c++) v += f[c] * (sfh ? 1 - sfh[c] : 1); M.vol0 = v * dx * dx; M.vol = M.vol0; M.vmax = 0;
     M.applyParams();
@@ -2050,7 +2134,10 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       enc.copyBufferToBuffer(B.uM, 0, B.u2, 0, M.S.NU * 4); enc.copyBufferToBuffer(B.wM, 0, B.w2, 0, M.S.NW * 4);
     }
     enc.copyBufferToBuffer(B.u2, 0, B.u, 0, M.S.NU * 4); enc.copyBufferToBuffer(B.w2, 0, B.w, 0, M.S.NW * 4);
-    pass = enc.beginComputePass(); run(pass, d.spongeU); run(pass, d.spongeW); run(pass, d.bcU); run(pass, d.bcW); run(pass, d.wallUst); run(pass, d.nut); run(pass, d.diffU); run(pass, d.diffW); pass.end();
+    pass = enc.beginComputePass(); run(pass, d.spongeU); run(pass, d.spongeW); run(pass, d.bcU); run(pass, d.bcW); run(pass, d.wallUst);
+    if (M.komega) { run(pass, d.kw); pass.end(); enc.copyBufferToBuffer(B.tk2, 0, B.tk, 0, M.S.N * 4); enc.copyBufferToBuffer(B.tw2, 0, B.tw, 0, M.S.N * 4); pass = enc.beginComputePass(); run(pass, d.kwWall); run(pass, d.kwNut); }
+    else run(pass, d.nut);
+    run(pass, d.diffU); run(pass, d.diffW); pass.end();
     enc.copyBufferToBuffer(B.u2, 0, B.u, 0, M.S.NU * 4); enc.copyBufferToBuffer(B.w2, 0, B.w, 0, M.S.NW * 4);
     pass = enc.beginComputePass(); if (M.hasPlants) run(pass, d.plantBend); run(pass, d.dragU); run(pass, d.dragW); run(pass, d.bcU); run(pass, d.bcW); run(pass, d.classify); run(pass, d.apU); run(pass, d.apW); pass.end();
     encodePressure(enc);

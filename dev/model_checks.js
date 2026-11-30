@@ -15,6 +15,9 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
   globalThis.registerModel = (m) => { M = m; };
   vm.runInThisContext(fs.readFileSync(path.join(__dirname, '..', 'model.js'), 'utf8'), { filename: 'model.js' });
   if (process.env.FLUME_TURB === '0') M.turbulence = false;
+  if (process.env.FLUME_KW === '1') M.komega = true;
+  if (process.env.FLUME_KW_KPAR === '1') M.komegaKpar = true;
+  if (process.env.FLUME_KW_AB) M.kwAb = +process.env.FLUME_KW_AB;   // diagnostic: k-omega buoyancy coefficient (1.36)   // diagnostic: keep the depth mixing under k-omega   // k-omega turbulence (stage 10) instead of Smagorinsky and the depth mixing
   if (process.env.FLUME_WM2 === '0') M.wm2 = false;   // diagnostic: linear paddle (before 2026-11-30)   // diagnostic: no eddy viscosity
   if (process.env.FLUME_CS) M.csSmag = +process.env.FLUME_CS;   // diagnostic: Smagorinsky constant (0.17)
   if (process.env.FLUME_CSR) M.csRoll = +process.env.FLUME_CSR;  // diagnostic: its value within two cells of air
@@ -206,11 +209,12 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     await setup(rr, { type: 'river', h0: zb + h1, q, hout: 0.85 * h2 });
     const dt = stepFor(d1, 3.5); await M.debug.steps(Math.round(+(process.env.FLUME_JUMPS_SPIN || 30) / dt), dt);
     const T = +(process.env.FLUME_JUMPS_T || 20), every = 0.05, ns = Math.round(T / every);
-    const s1 = new Float64Array(nx), s2 = new Float64Array(nx), hist = []; let nCav = 0, nAir = 0, nWet = 0;
+    const s1 = new Float64Array(nx), s2 = new Float64Array(nx), hist = [], ntS = new Float64Array(nx * nz), ntN = new Float64Array(nx * nz); let nCav = 0, nAir = 0, nWet = 0;
     const solid = new Uint32Array((await M.debug.read('solid')).slice().buffer);
     for (let j = 0; j < ns; j++) {
       await M.debug.steps(Math.max(1, Math.round(every / dt)), dt);
       const e = await M.debug.read('eta'), f = await M.debug.read('f');
+      if (j % 4 === 0) { const ntv = await M.debug.read('nt'); for (let c = 0; c < nx * nz; c++) if (f[c] > 0.5) { ntS[c] += ntv[c]; ntN[c]++; } }
       const row = new Float32Array(nx); for (let i = 0; i < nx; i++) { const v = e[i] > 0 ? e[i] - zb : 0; s1[i] += v; s2[i] += v * v; row[i] = v; } hist.push(row);
       // air under the surface between 4 and 7 m (FLUME_JUMPS_L: a longer flume, to see what the outlet does): open to the sky or closed (flood from the top row)
       if (j % 4 === 0) { const open = new Uint8Array(nx * nz), st = []; for (let i = 0; i < nx; i++) { const c = i + nx * (nz - 1); if (f[c] < 0.5) { open[c] = 1; st.push(c); } }
@@ -243,6 +247,8 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     console.log('  jump roller: y1 ' + (y1 * 1000).toFixed(1) + ' mm, y2 ' + (y2 * 1000).toFixed(1) + ' mm, Fr1 ' + Fr1.toFixed(2) + ', toe ' + (i1 * d1).toFixed(2) + ' m; roller length ' + Lr.toFixed(2) + ' m = ' + (Lr / y1).toFixed(1) + ' y1 (lab 6(Fr1-1) = ' + (LrT / y1).toFixed(1) + ' y1, ' + LrT.toFixed(2) + ' m)');
     console.log('  surface fluctuation: peak ' + (sd[ip] / y1).toFixed(2) + ' y1 at ' + ((ip - i1) * d1 / Math.max(Lr, d1)).toFixed(2) + ' Lr past the toe (lab ' + etaT.toFixed(2) + ' y1, first half of the roller); 2 Lr on: ' + (sd[Math.min(nx - 1, i1 + 2 * (i2 - i1))] / y1).toFixed(2) + ' y1');
     console.log('  toe movement: sd ' + (tsd * 100).toFixed(1) + ' cm = ' + (tsd / y1).toFixed(1) + ' y1 (lab amplitude about 0.11 Fr1 + 0.5 = ' + (0.11 * Fr1 + 0.5).toFixed(2) + ' y1, Wang & Chanson Eq. 5, Fr1 > 3.8), about ' + (cross / 2 / T).toFixed(2) + ' Hz; at the peak: slow part ' + (sdSlow / y1).toFixed(2) + ' y1, fast ' + (sdFast / y1).toFixed(2) + ' y1');
+    { let sR = 0, nR = 0, sD = 0, nD = 0; for (let i = 0; i < nx; i++) for (let k = 0; k < nz; k++) { const c = i + nx * k; if (!ntN[c]) continue; const v = ntS[c] / ntN[c]; if (i >= i1 && i <= i2) { sR += v; nR++; } else if (i > i2 + Math.round(1 / d1) && i < i2 + Math.round(2 / d1)) { sD += v; nD++; } }
+      console.log('  eddy viscosity: roller mean ' + (sR / Math.max(nR, 1) * 1e4).toFixed(2) + ' cm2/s, 1-2 m downstream ' + (sD / Math.max(nD, 1) * 1e4).toFixed(2) + ' cm2/s (a roller of 0.01 U1 y1 would be ' + (0.01 * q / y1 * y1 * 1e4).toFixed(1) + ')'); }
     console.log('  air under the surface 4-7 m: ' + (100 * nAir / Math.max(nWet, 1)).toFixed(1) + '% of the cells, closed pockets ' + (100 * nCav / Math.max(nWet, 1)).toFixed(1) + '% (cell ' + (d1 * 1000).toFixed(0) + ' mm)');
   }
 
@@ -715,6 +721,12 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     const a = at(10), b = at(15), Ef = (x) => { const v = at(x); return E[Math.round(x / ddx)] + v.Um * v.Um / (2 * g); };
     // u* from the momentum balance, sqrt(g h S), with S the energy slope over 5-15 m
     const slope = (Ef(5) - Ef(15)) / 10, slopeK = ((q / hd) / keu) ** 2 / (g * hd), ustB = Math.sqrt(g * a.h * Math.max(slope, 0)), UuB = a.Um / ustB;
+    if (process.env.FLUME_KW_DIAG) {   // the eddy viscosity profile at 10 m against kappa u* z (1 - z/h) (u* from the momentum balance)
+      const nt = await M.debug.read('nt'), tk = await M.debug.read('tk'), tw = await M.debug.read('tw'), i = Math.round(10 / ddx); let line = '';
+      for (let k = kb; k < kb + Math.round(a.h / ddx); k += 3) { const z = (k + 0.5) * ddx - zb; line += ' z ' + (z * 100).toFixed(1) + ': ' + (nt[i + nx * k] * 1e4).toFixed(2) + ' vs ' + (0.41 * ustB * z * (1 - z / a.h) * 1e4).toFixed(2) + ' (k ' + (tk[i + nx * k] * 1e4).toFixed(2) + ', w ' + tw[i + nx * k].toFixed(2) + ');'; }
+      console.log('  nu_T (cm2/s) model vs log law at 10 m:' + line);
+      let ln2 = ''; for (let x = 1; x < L; x += 2) { const v = at(x); ln2 += ' ' + x + ' m: E ' + (Ef(x) * 1000).toFixed(1) + ' mm, U ' + (v.Um * 100).toFixed(1) + ', U/u*w ' + v.Uu.toFixed(1) + ';'; } console.log('  along the flume:' + ln2);
+    }
     check("log law: U/u* (u* from the momentum balance) within 10% of Keulegan, and the wall's U/u* the same at 10 and 15 m within 5% (no drift)",
       Math.abs(UuB / keu - 1) < 0.10 && Math.abs(a.Uu / b.Uu - 1) < 0.05,
       'U/u* ' + UuB.toFixed(1) + ' vs Keulegan ' + keu.toFixed(1) + ' (energy slope ' + (slope * 1e4).toFixed(2) + 'e-4 vs ' + (slopeK * 1e4).toFixed(2) + 'e-4); wall U/u* ' + a.Uu.toFixed(1) + ' at 10 m, ' + b.Uu.toFixed(1) + ' at 15 m' + (M.kpar != null ? ' (KPAR ' + M.kpar + ')' : ''));
