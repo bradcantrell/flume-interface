@@ -34,6 +34,9 @@ const SCENES = {
   // the same beach as a bed of coarse sand (with SED=<bed speed-up>: the waves reshape it)
   sandbeach: { L: 10, H: 0.7, dx: 0.01, cls: 1, p: { type: 'wave', h0: 0.30, H: 0.07, T: 1.8, farEnd: 'wall', absorb: true, sediment: false },
     paint: (x, z) => (z < 0.02 ? 1 : z < 0.02 + Math.max(0.03, (x - 5.5) / 8) ? 4 : 0), view: { x0: 5.0, z0: 0.0, L: 4.0, ve: 2, H: 440 } },
+  // the susmass and shoaling checks' flume as a fixed bed: 12 cm waves, 2 s, on 1:40 (they lose height from 3 m)
+  slope: { L: 12, H: 0.8, dx: 0.01, p: { type: 'wave', h0: 0.42, H: 0.12, T: 2.0, farEnd: 'wall', absorb: true, sediment: false },
+    paint: (x, z) => (z < 0.08 + 0.025 * x ? 1 : 0), view: { x0: 1.0, z0: 0.05, L: 6.0, ve: 3, H: 420 } },
   // the check's smooth hump: a river over a cosine hump 0.1 m high
   hump: { L: 10, H: 0.6, dx: 0.01, p: { type: 'river', h0: 0.32, q: 0.12, hout: 0.30, sediment: false },
     paint: (x, z) => (z < 0.02 + (Math.abs(x - 4) < 1 ? 0.05 * (1 + Math.cos(Math.PI * (x - 4))) : 0) ? 1 : 0), view: { x0: 2.4, z0: -0.01, L: 3.6, ve: 2, H: 420 } },

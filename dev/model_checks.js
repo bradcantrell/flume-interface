@@ -14,6 +14,8 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
   let M = null;
   globalThis.registerModel = (m) => { M = m; };
   vm.runInThisContext(fs.readFileSync(path.join(__dirname, '..', 'model.js'), 'utf8'), { filename: 'model.js' });
+  if (process.env.FLUME_TURB === '0') M.turbulence = false;
+  if (process.env.FLUME_WM2 === '0') M.wm2 = false;   // diagnostic: linear paddle (before 2026-11-30)   // diagnostic: no eddy viscosity
   if (process.env.FLUME_CS) M.csSmag = +process.env.FLUME_CS;   // diagnostic: Smagorinsky constant (0.17)
   if (process.env.FLUME_CSR) M.csRoll = +process.env.FLUME_CSR;  // diagnostic: its value within two cells of air
   if (process.env.FLUME_BUB && process.env.FLUME_BUB !== '0') { M.bubbles = true; M.bubEvery = +process.env.FLUME_BUB; }   // diagnostic: closed air pockets rise out as bubbles (off by default, 2026-11-29)
@@ -484,6 +486,59 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
     check('time-mean suspended profile follows Rouse for the model\'s u* (within 25% at 0.3, 0.5, 0.7 of the depth)', isFinite(worst) && Cm[ka] > 0 && worst < 0.25, 'Rouse number ' + P.toFixed(2) + '; ' + rows.join(', '));
   }
   // 19. bed plus suspended sediment is conserved in a closed wave flume (bed speed-up 1)
+  // diagnostic (only with FLUME_SHOAL_DIAG): do waves on a fixed 1:40 slope grow as linear shoaling says
+  // (Ks = sqrt(cg1/cg) from x = 1 m) until they break near H/h 0.8-1? Otsuka & Watanabe 2012 (ICCE 33,
+  // Table 1, read at the source): T 2.0 s on 1:20 with 0.2 mm sand broke as a spilling breaker at Hb 13.7 cm,
+  // hb 14.1 cm. The susmass case (12 cm, 2 s, 1:40) lost height from 3 m at H/h 0.45 (research/surf-profile)
+  if (process.env.FLUME_SHOAL_DIAG) {
+    const T = 2.0, om = 2 * Math.PI / T, bedZ = (x) => 0.08 + (process.env.FLUME_SHOAL_FLAT ? 0 : 0.025) * x, cg = (h) => { const k = M.debug.waveNumber(om, h), kh = k * h; return 0.5 * (om / k) * (1 + 2 * kh / Math.sinh(2 * kh)); };
+    for (const Hs of (process.env.FLUME_SHOAL_H || '0.04,0.12').split(',').map(Number)) {
+      const rr = flume(12, 0.8, d1, (x, z) => (z < bedZ(x) ? 1 : 0)), nx = rr.nx;
+      await setup(rr, { type: 'wave', h0: 0.42, H: Hs, T, farEnd: process.env.FLUME_SHOAL_FLAT ? 'beach' : 'wall', absorb: true });
+      M.particles = false; M.settle = 10;
+      const e1 = new Float64Array(nx), e2 = new Float64Array(nx); let n = 0, next = 0;
+      while (M.t < 40) { M.frame(1 / 60, true); await M.device.queue.onSubmittedWorkDone(); await new Promise(res => setTimeout(res, 1));
+        if (M.t > 20 && M.t >= next) { next = M.t + 0.04; const e = await M.debug.read('eta'); for (let i = 0; i < nx; i++) { const v = e[i] > 0 ? e[i] : 0; e1[i] += v; e2[i] += v * v; } n++; } }
+      M.particles = true;
+      const H = (x) => { const i = Math.round(x / d1); return 2 * Math.SQRT2 * Math.sqrt(Math.max(e2[i] / n - (e1[i] / n) ** 2, 0)); };
+      const H1 = H(1), cg1 = cg(0.42 - bedZ(1));
+      let line = '';
+      for (let x = 1; x < 11.6; x += 1) { const h = 0.42 - bedZ(x), Hl = H1 * Math.sqrt(cg1 / cg(h)); line += ' ' + x.toFixed(0) + ' m (h ' + (h * 100).toFixed(0) + '): ' + (H(x) * 100).toFixed(1) + ' vs ' + (Hl * 100).toFixed(1) + (Hl / h > 0.8 ? '*' : '') + ';'; }
+      console.log('  shoaling H ' + (Hs * 100).toFixed(0) + ' cm (model vs linear, cm; * past H/h 0.8):' + line);
+    }
+  }
+
+  // diagnostic (only with FLUME_SURF_DIAG): the time-mean suspended sand profile under breaking waves, for a
+  // published comparison (the susmass case: 12 m closed flume, fine sand on 1:40, H 0.12 m, T 2 s), stepped as
+  // the page steps. Wave height along the flume from the surface's standard deviation; profiles C(z) averaged over the
+  // second half of the run at points around the breaker, with an exponential decay height fitted (C = C0 e^(-z/Ls))
+  if (process.env.FLUME_SURF_DIAG) {
+    const rr = setCls(sandFlume(12, 0.8, d1, (x) => 0.08 + 0.025 * x), 0), nx = rr.nx, nz = rr.nz;
+    await setup(rr, { type: 'wave', h0: 0.42, H: 0.12, T: 2.0, farEnd: 'wall', absorb: true, sediment: true, morfac: 1 });
+    M.particles = false; M.settle = 10;
+    const Tt = +(process.env.FLUME_SURF_T || 60), every = 0.05, emax = new Float32Array(nx).fill(-1), e1 = new Float64Array(nx), e2 = new Float64Array(nx), en = new Float64Array(nx), Cs = new Float64Array(nx * nz), Cn = new Float64Array(nx * nz);
+    let next = 0;
+    while (M.t < Tt) { M.frame(1 / 60, true); await M.device.queue.onSubmittedWorkDone(); await new Promise(res => setTimeout(res, 1));
+      if (M.t >= next && M.t > Tt / 2) { next = M.t + every; const e = await M.debug.read('eta'), cs = await M.debug.read('cs'), f = await M.debug.read('f');
+        for (let i = 0; i < nx; i++) { if (e[i] > 0) { emax[i] = Math.max(emax[i], e[i]); e1[i] += e[i]; e2[i] += e[i] * e[i]; en[i]++; } }
+        for (let c = 0; c < nx * nz; c++) if (f[c] > 0.5) { Cs[c] += cs[3 * c] + cs[3 * c + 1] + cs[3 * c + 2]; Cn[c]++; } } }
+    M.particles = true;
+    const b = await readBed(), bedAt = (i) => b.zs[i] >= 0 ? b.zs[i] : 0.08 + 0.025 * (i + 0.5) * d1, H = (i) => en[i] > 10 ? 2 * Math.SQRT2 * Math.sqrt(Math.max(e2[i] / en[i] - (e1[i] / en[i]) ** 2, 0)) : 0;   // regular waves: H = 2 sqrt(2) sd(eta) (the range caught spray)
+    let ib = Math.round(2 / d1); for (let i = ib; i < nx - 10; i++) if (emax[i] > 0 && H(i) > H(ib)) ib = i;
+    let hp = ''; for (let x = 0.5; x < 12; x += 0.5) { const i = Math.round(x / d1); hp += ' ' + x.toFixed(1) + ':' + (H(i) * 100).toFixed(1); } console.log('  wave height along the flume (m: cm):' + hp);
+    const xb = (ib + 0.5) * d1;
+    console.log('  surf: breaker (largest wave height) at x ' + xb.toFixed(2) + ' m, H ' + (H(ib) * 100).toFixed(1) + ' cm, still depth ' + ((0.42 - bedAt(ib)) * 100).toFixed(1) + ' cm');
+    for (const dxp of [-1.0, 0, 0.5, 1.0, 1.5]) {
+      const i = Math.round((xb + dxp) / d1); if (i < 0 || i >= nx) continue; const zb = bedAt(i), hl = 0.42 - zb; if (hl <= 2 * d1) continue;
+      const prof = []; for (let k = 0; k < nz; k++) { const c = i + nx * k, z = (k + 0.5) * d1 - zb; if (z <= 0 || z > hl) continue; prof.push([z, Cn[c] > 0 ? Cs[c] / Cn[c] : 0]); }
+      // least-squares fit of ln C on z over the lower 70% of the depth (where C > 0)
+      const pts = prof.filter(([z, C]) => C > 1e-7 && z < 0.7 * hl); let Ls = NaN, C0 = NaN;
+      if (pts.length >= 3) { const n = pts.length, sx = pts.reduce((a, [z]) => a + z, 0), sy = pts.reduce((a, [, C]) => a + Math.log(C), 0), sxx = pts.reduce((a, [z]) => a + z * z, 0), sxy = pts.reduce((a, [z, C]) => a + z * Math.log(C), 0); const sl = (n * sxy - sx * sy) / (n * sxx - sx * sx); Ls = -1 / sl; C0 = Math.exp((sy - sl * sx) / n); }
+      const at = (fr) => { const z = fr * hl; let best = prof[0]; for (const pp of prof) if (Math.abs(pp[0] - z) < Math.abs(best[0] - z)) best = pp; return best ? best[1] : 0; };
+      console.log('  x ' + ((i + 0.5) * d1).toFixed(2) + ' m (breaker ' + (dxp >= 0 ? '+' : '') + dxp.toFixed(1) + ' m): depth ' + (hl * 100).toFixed(1) + ' cm, H ' + (H(i) * 100).toFixed(1) + ' cm; C (g/l, 2650 kg/m3) at 0.1/0.3/0.5/0.7 h: ' + [0.1, 0.3, 0.5, 0.7].map(fr => (at(fr) * 2650).toFixed(2)).join(' / ') + '; fit C0 ' + (C0 * 2650).toFixed(2) + ' g/l, Ls ' + (Ls * 100).toFixed(1) + ' cm');
+    }
+  }
+
   if (want('susmass')) {
     // Stepped as the page steps (M.frame: every-frame time step from the fastest water). Breaking throws
     // jets of several m/s, and a fixed step sized for 1 m/s took the sand past Courant 1: its clip at zero

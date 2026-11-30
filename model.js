@@ -679,7 +679,12 @@ fn cut(s:f32) -> f32 { return select(1.0 + s, s, s > 0.0); }
     susAdv: K([['u', 'f'], ['w', 'f'], ['typ', 'u'], ['cs', 'f'], ['co', 'f'], ['bed', 'f'], ['eta', 'f'], ['cg', 'f'], ['SP', 'U']], `if (c >= prm.nx*prm.nz) {return;}
       let N = prm.nx; let W = prm.nx + 1u; let i = c % N; let k = c / N; let dx = prm.dx;
       // sand is carried in water cells whose centre is above the bed; the sliver of a cut cell under it holds none
-      if (!sand(c, i, k) || spv(13u) < 0.5) { co[3u*c] = cs[3u*c]; co[3u*c+1u] = cs[3u*c+1u]; co[3u*c+2u] = cs[3u*c+2u]; return; }
+      if (!sand(c, i, k) || spv(13u) < 0.5) {
+        // a cell that has drained (air above water) hands its sand to the water cell below, which takes it in
+        // below (it stayed behind in the air and came back with the next crest: an upside-down mean profile
+        // near the break, 2026-11-30)
+        if (spv(13u) >= 0.5 && typ[c] == 2u && k > 0u && sand(c - N, i, k - 1u)) { co[3u*c] = 0.0; co[3u*c+1u] = 0.0; co[3u*c+2u] = 0.0; return; }
+        co[3u*c] = cs[3u*c]; co[3u*c+1u] = cs[3u*c+1u]; co[3u*c+2u] = cs[3u*c+2u]; return; }
       let zb = max(bed[3u*i], 0.0); let h = max(eta[i] - zb, dx); let us = eta[prm.nx + i];
       let aW = cg[4u*c]; let aS = cg[4u*c+1u]; let aE = cg[4u*c+3u]; var aN = 0.0; if (k + 1u < prm.nz) { aN = cg[4u*(c+N)+1u]; } let to = cg[4u*c+2u];
       for (var q = 0u; q < 3u; q++) {
@@ -703,7 +708,9 @@ fn cut(s:f32) -> f32 { return select(1.0 + s, s, s > 0.0); }
         if (k > 0u) { let cn = c - N; if (sand(cn, i, k - 1u)) { let wsf = w[i+N*k] - ws;
           let csf = select(face(cv(i32(i), i32(k)+1, q, C), C, cs[3u*cn+q]), face(cv(i32(i), i32(k)-2, q, cs[3u*cn+q]), cs[3u*cn+q], C), wsf > 0.0);
           fs = wsf*csf - kmixz(k, us, zb, h)*(C - cs[3u*cn+q])/dx; } }
-        co[3u*c+q] = max(C - prm.dt/dx*(aE*fe - aW*fw + aN*fN - aS*fs)/to, 0.0);
+        var gain = 0.0;
+        if (k + 1u < prm.nz && typ[c + N] == 2u) { gain = cs[3u*(c + N)+q]*cg[4u*(c + N)+2u]/max(to, 0.05); }   // from a drained cell above (see above)
+        co[3u*c+q] = max(C - prm.dt/dx*(aE*fe - aW*fw + aN*fN - aS*fs)/to, 0.0) + gain;
       }`, MM + `fn sand(cc:u32, i:u32, k:u32) -> bool { if (typ[cc] != 1u) { return false; } let z = bed[3u*i]; return !(z >= 0.0 && (f32(k) + 0.5)*prm.dx < z); }
 // mixing height: the depth in a river; under waves the wave boundary layer, 2 kappa u* / omega (audit I5:
 // the river's full-depth profile stirred sand through the whole column under every wave; above the layer
@@ -977,10 +984,24 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
           // piston paddle; with absorption it also corrects by the level it sees at its face, so
           // waves coming back from the flume are absorbed instead of re-reflected
           let t = tb[0]; let rw = min(t*prm.om/12.566371, 1.0);
+          let h = max(prm.hin - prm.zin, prm.dx);
           var up = 0.5*prm.S*prm.om*sin(prm.om*t)*rw;
+          // second-order generation (2026-11-30): a sinusoidal piston also sheds a free second harmonic that
+          // beats with the wave and breaks it early (12 cm, 2 s waves broke at H/h 0.45 on 1:40). The board adds
+          // X2 sin(2 wt + 2 delta), X2 = H^2/(32 h) (3 cosh kh / sinh^3 kh - 2/m1), m1 = H/S (Madsen 1971 via
+          // Jiao et al. 2025 Eqs. 16-18 and Altomare et al. 2021 Eqs. 42-43; valid for H L^2/h^3 < 8 pi^2/3);
+          // here delta = -pi/2, so its velocity is -2 w X2 cos 2wt. The absorbing correction expects the
+          // wave's bound second harmonic too (Stokes: -B cos 2wt, B = k a^2/4 cosh kh (2 + cosh 2kh)/sinh^3 kh)
+          var e2 = 0.0;
+          if (WM2 == 1u && prm.S > 0.0) {
+            var k = prm.om*prm.om/prm.g; for (var it = 0; it < 30; it++) { k = prm.om*prm.om/(prm.g*tanh(k*h)); }
+            let kh = k*h; let sh = sinh(kh); let ch = cosh(kh); let Hh = 2.0*prm.amp; let m1 = Hh/prm.S;
+            let X2 = Hh*Hh/(32.0*h)*(3.0*ch/(sh*sh*sh) - 2.0/m1);
+            up -= 2.0*prm.om*X2*cos(2.0*prm.om*t)*rw*rw;
+            e2 = -(k*prm.amp*prm.amp/4.0)*ch*(2.0 + cosh(2.0*kh))/(sh*sh*sh)*cos(2.0*prm.om*t)*rw*rw;
+          }
           if (prm.absorb > 0.5 && eta[0] > 0.0) {
-            let h = max(prm.hin - prm.zin, prm.dx);
-            up -= sqrt(prm.g/h)*((eta[0] - tb[1]) - prm.amp*sin(prm.om*t)*rw);
+            up -= sqrt(prm.g/h)*((eta[0] - tb[1]) - prm.amp*sin(prm.om*t)*rw - e2);
           }
           // the face is fixed, so a crest's wet depth would carry more in than a trough takes out
           // (a Stokes flux with no return, audit I3): scale by still depth over wet depth, so the
@@ -1014,7 +1035,7 @@ fn vel(x:f32, z:f32) -> vec2f { return vec2f(sU(x, z), sW(x, z)); }
         let wf0 = clamp((e - f32(k)*prm.dx)/prm.dx - zU[c], 0.0, AU[c]);
         let shp = max(log(30.0*max((f32(k) + zU[c] + 0.5*wf0)*prm.dx - prm.zout, 1e-4)/kw), 1.0);
         u[c] = uo*Wt*shp/max(S, 1e-6); return; }
-      if (solid[i-1u+prm.nx*k] != 0u || solid[i+prm.nx*k] != 0u || AU[c] <= 0.0) { u[c] = 0.0; }`),
+      if (solid[i-1u+prm.nx*k] != 0u || solid[i+prm.nx*k] != 0u || AU[c] <= 0.0) { u[c] = 0.0; }`, 'override WM2: u32 = 1u;   // second-order paddle (0: linear)\n'),
     bcW: K([['w', 'f'], ['solid', 'u'], ['AW', 'f']], `let N = prm.nx; if (c >= N*(prm.nz+1u)) {return;} let i = c % N; let k = c / N;
       if (k == 0u || k == prm.nz) { w[c] = 0.0; return; }
       if (solid[i+N*(k-1u)] != 0u || solid[i+N*k] != 0u || AW[c] <= 0.0) { w[c] = 0.0; }`),
@@ -1793,7 +1814,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       colWater: D('colWater', P0, [B.f, B.th, B.sf, B.bed, SPU], nx, { CLOSE: CUT.close }),
       bedCells: D('bedCells', P0, [B.solid, B.sf, B.bed, B.f, B.cs, B.th, B.ks, B.sf0, SPU], N, { CLOSE: CUT.close, CUTB: M.cutCells === false ? 0 : 1 }),
       macU: D('macU', P0, [B.u, B.w, B.u2, B.uM, B.typ, B.th], NU, ADVC()), macW: D('macW', P0, [B.u, B.w, B.w2, B.wM, B.typ, B.th], NW, ADVC()),
-      bcU: D('bcU', P0, [B.u, B.solid, B.tb, B.eta, B.ks, B.lam, B.AU, B.zU], NU), bcW: D('bcW', P0, [B.w, B.solid, B.AW], NW),
+      bcU: D('bcU', P0, [B.u, B.solid, B.tb, B.eta, B.ks, B.lam, B.AU, B.zU], NU, { WM2: M.wm2 === false ? 0 : 1 }), bcW: D('bcW', P0, [B.w, B.solid, B.AW], NW),
       spongeU: D('spongeU', P0, [B.u], NU), spongeW: D('spongeW', P0, [B.w], NW),
       rhs: D('rhs', P0, [B.typ, B.u, B.w, B.r, B.p, B.CU, B.CW], N),
       applyA: D('applyA0', P0, [B.typ, B.s, B.q, B.lam, B.CU, B.CW], N),
