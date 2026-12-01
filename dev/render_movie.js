@@ -34,6 +34,9 @@ const SCENES = {
   // the same beach as a bed of coarse sand (with SED=<bed speed-up>: the waves reshape it)
   sandbeach: { L: 10, H: 0.7, dx: 0.01, cls: 1, p: { type: 'wave', h0: 0.30, H: 0.07, T: 1.8, farEnd: 'wall', absorb: true, sediment: false },
     paint: (x, z) => (z < 0.02 ? 1 : z < 0.02 + Math.max(0.03, (x - 5.5) / 8) ? 4 : 0), view: { x0: 5.0, z0: 0.0, L: 4.0, ve: 2, H: 440 } },
+  // a dam break: 0.6 m of water released into 5 cm, against a far wall (the frameloop check's case)
+  dambreak: { L: 6, H: 1.0, dx: 0.01, p: { type: 'wave', h0: 0.05, H: 0, T: 2.0, farEnd: 'wall', absorb: false, sediment: false },
+    paint: () => 0, water: (x, z) => z < 0.05 || (x < 1.5 && z < 0.6), view: { x0: 0, z0: 0, L: 6, ve: 1, H: 280 } },
   // the susmass and shoaling checks' flume as a fixed bed: 12 cm waves, 2 s, on 1:40 (they lose height from 3 m)
   slope: { L: 12, H: 0.8, dx: 0.01, p: { type: 'wave', h0: 0.42, H: 0.12, T: 2.0, farEnd: 'wall', absorb: true, sediment: false },
     paint: (x, z) => (z < 0.08 + 0.025 * x ? 1 : 0), view: { x0: 1.0, z0: 0.05, L: 6.0, ve: 3, H: 420 } },
@@ -71,6 +74,10 @@ const SCENES = {
   M.setScale('lab'); Object.assign(M.p, S.p);
   if (process.env.SED) { M.p.sediment = process.env.SED !== '0'; if (+process.env.SED > 1) M.p.morfac = +process.env.SED; }   // the moving bed on (SED=1), or on with this bed speed-up
   M.setGrid({ nx, nz, dx }, r); M.reset();
+  // a scene may start from its own water (the dam break: a column held behind a wall that is not there)
+  if (S.water) { const f = new Float32Array(N); for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) f[i + nx * k] = S.water((i + 0.5) * dx, (k + 0.5) * dx) ? 1 : 0; M.debug.write('f', f); }
+  // VIEW=x0,z0,L,ve,H: another framing of the scene (close-ups, the reel's vertical crops; H in px at 1600 wide)
+  if (process.env.VIEW) { const [x0, z0, L, ve, Hh] = process.env.VIEW.split(',').map(Number); S.view = Object.assign({}, S.view, { x0, z0, L, ve, H: Hh }); }
   // W: output width (1600 by default; 3840 for 4K), the height and line weights scale with it
   const W = +(process.env.W || 1600), up = W / 1600, H = Math.round(up * +(process.env.H || S.view.H || 480)), v = S.view, sc = W / v.L, view = { x0: v.x0, z0: v.z0, s: sc / up, ve: v.ve, cw: W / up, ch: H / up, dpr: up };   // the renderer takes CSS pixels and multiplies by dpr
   const lw = Math.max(1, Math.round(up));      // the cut line's half width in pixels
