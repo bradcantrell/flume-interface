@@ -1479,12 +1479,11 @@ fn smp(i:i32, k:i32) -> f32 {
   // depth under the surface measured locally: up from this row to the first air cell (at most 64
   // cells) in the two nearest columns, with that cell's fill as the fraction, blended across, so spray
   // or a broken surface above does not make the colour jump and there are no column stripes
-  // four columns with tapering (cubic B-spline) weights: under a broken surface neighbouring columns
-  // disagree, and two columns left vertical bands in the shading
+  // eight columns with Gaussian weights (sigma 1.6 columns): under a broken surface neighbouring columns
+  // disagree, and two (later four) columns left vertical bands in the shading, visible at 4K
   let gxs = clamp(x / V0.dx - 0.5, 0.0, V0.nx - 1.0); let cs0 = i32(floor(gxs)); let as_ = gxs - f32(cs0);
-  let wb = vec4f(pow(1.0 - as_, 3.0), 3.0*as_*as_*as_ - 6.0*as_*as_ + 4.0, -3.0*as_*as_*as_ + 3.0*as_*as_ + 3.0*as_ + 1.0, as_*as_*as_)/6.0;
   var zsum = 0.0; var wsum = 0.0;
-  for (var q = 0; q < 4; q++) { let sf = surfAt(clamp(cs0 - 1 + q, 0, nx - 1), ck); if (sf.y > 0.5) { zsum += wb[q]*sf.x; wsum += wb[q]; } }
+  for (var q = -3; q <= 4; q++) { let dq = f32(q) - as_; let wq = exp(-dq*dq/(2.0*1.6*1.6)); let sf = surfAt(clamp(cs0 + q, 0, nx - 1), ck); if (sf.y > 0.5) { zsum += wq*sf.x; wsum += wq; } }
   var zs = max(e, z + 64.0*V0.dx);
   if (wsum > 0.0) { zs = zsum/wsum; }
   let d = max(zs - z, 0.0);
@@ -2191,7 +2190,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) a: f32 };
       const want = Math.min(dtWall, 0.05) * (M.p.speed || 1);
       // never queue more than about 40 ms of GPU work in one frame (a slow GPU must not trip
       // the browser's watchdog); the first frame does one step to measure
-      const budget = M.msStep > 0 ? Math.max(1, Math.floor(40 / M.msStep)) : 1;
+      const budget = M.msStep > 0 ? Math.max(1, Math.floor((M.budgetMs || 40) / M.msStep)) : 1;   // M.budgetMs: a recording that waits for the GPU anyway can allow more
       // just after a restart or an edit the flow can change fast: single steps until the speed is known
       const n = M.settle > 0 ? 1 : Math.max(1, Math.min(M.maxSteps || 10, budget, Math.ceil(want / M.dt)));
       if (M.settle > 0) M.settle--;
