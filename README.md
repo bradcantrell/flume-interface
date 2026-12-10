@@ -23,6 +23,7 @@ or Edge, or Safari 26 and later).
 - **The look.** Beds and shapes are drawn with smooth outlines, suspended sediment shows as a sandy cloud, and foam gathers where fast water meets the surface.
 - **Images and video.** Save the view as a PNG, or record it as a video for a presentation or a reel.
 - Scenes save to and open from a `scene.json` file, and the last scene is kept in the browser.
+- **Import section** reads a surface modeled in Rhino or Blender (an OBJ file in meters, read in the browser) and shows it from above. A line drawn across it becomes the bed of the flume at its real length and heights: lab scale up to 30 m, field scale beyond. `section.js` does this with `surface.js`, which is vendored from sediment-interface, where it is changed and checked. `dev/section_checks.js` checks the section.
 - **OpenFOAM export.** The flume you drew becomes a 2D OpenFOAM case (OpenFOAM 12 or later, `foamRun` with `incompressibleVoF`), with the same porous and plant drag, probes of the water surface along the flume, and k-epsilon turbulence with rough walls for a river or laminar flow for waves (k-epsilon is the choice when waves break).
 
 Sediment does not move in the OpenFOAM export (stock OpenFOAM has no morphodynamics). The gauges are exported as probe points.

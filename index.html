@@ -216,6 +216,8 @@
     <h2>Scene</h2>
     <div class="btns">
       <button id="undo">undo</button><button id="save">save</button><button id="open">open</button>
+      <button id="import-section" title="Cut a section through a surface modelled in Rhino or Blender (an OBJ file in metres): the ground along the line becomes the bed">import section</button>
+      <input id="section-file" type="file" accept=".obj" hidden>
       <button id="still" title="Save the view as a PNG">save image</button><button id="record" title="Record the view as a WebM video">record video</button>
       <input id="open-file" type="file" accept=".json,application/json" hidden>
     </div>
@@ -1431,7 +1433,7 @@ const GUIDE_STEPS = [
   { title: 'Flume settings', target: sidebarSection('Flume'), text: '<p>Lab scale starts as a 20 meter glass flume. Field scale starts as a 400 meter reach of river or coast. Length, height and resolution set the grid, and a finer grid is slower.</p><p>The bed drawing setting chooses how sediment shows inside the ground.</p>' },
   { title: 'Material', target: sidebarSection('Material'), text: '<p>What the drawing tools draw with. Solid for concrete and rock, porous for rubble and reefs, plants for vegetation that bends in the flow, and sediment for a bed that can move. Each has a few properties, such as stone size or how stiff the stems are.</p>' },
   { title: 'Bed', target: sidebarSection('Bed'), text: '<p>The floor of the flume and what it is made of. Flatten it, give it a slope or smooth it. With the bed tool you can drag its points directly in the drawing.</p>' },
-  { title: 'Scene', target: sidebarSection('Scene'), text: '<p>Undo, save the flume to a file and open it again, save an image or record a video. The OpenFOAM export writes the same flume as a case for a full simulation.</p>' },
+  { title: 'Scene', target: sidebarSection('Scene'), text: '<p>Undo, save the flume to a file and open it again, save an image or record a video. The OpenFOAM export writes the same flume as a case for a full simulation.</p><p><b>import section</b> brings in ground of your own. Open a surface modeled in Rhino or Blender, saved as an OBJ file in meters, and you see it from above. Drag a line across it, from the end the water comes from to the end it goes to, and the ground along that line becomes the bed of the flume at its real length and height. A section up to 30 meters long runs as a lab flume, and a longer one at the field scale. Export the model in meters, since a file in other units comes in at the wrong size. The file is read in your browser and is not uploaded.</p>' },
   { title: 'Readouts', target: '#stats-box', text: '<p>In the corner of the flume, one line shows the model time, how fast it runs compared with real time, and how far the bed has moved. Click it to see all the readouts, such as the grid, the top speed and the water volume, and click again to roll them up.</p>' },
   { title: 'Moving around', target: '#keys', text: '<p>The wheel zooms. Drag with the middle mouse button or use the arrow keys to pan, which also works on a trackpad. Alt (Option on a Mac) and the wheel change the vertical exaggeration, and pressing 0 fits the whole flume again.</p><p>Press ? at any time to open this guide.</p>' },
 ];
@@ -1760,5 +1762,23 @@ window.addEventListener('load', () => { boot().catch((e) => { console.error(e); 
 </script>
 <script src="model.js"></script>
 <script src="site.js"></script>
+<script src="section.js"></script>
+<script>
+// 'import section': a line across a modelled surface becomes the bed (section.js)
+(() => {
+  const btn = document.getElementById('import-section'), inp = document.getElementById('section-file');
+  if (!btn || !inp || typeof FLUME_SECTION === 'undefined') return;
+  const note = (t) => { btn.title = t || btn.title; btn.textContent = t && t.indexOf('reading') === 0 ? 'reading…' : 'import section'; if (t && t.indexOf('reading') !== 0 && t) setTimeout(() => alert(t), 0); };
+  btn.addEventListener('click', () => { btn.blur(); inp.value = ''; inp.click(); });
+  inp.addEventListener('change', () => {
+    const f = inp.files && inp.files[0]; if (!f) return;
+    FLUME_SECTION.importFile(f, {
+      note,
+      options: () => ({ cur: model && model.state ? model.state() : null, dx: { lab: domainDefaults('lab').dx, field: domainDefaults('field').dx }, res: RES_FACTOR, resNow: DOMAIN.res, scaleNow: DOMAIN.scale, cls: scene.bed.cls }),
+      apply: (sc) => { pushUndo(); if (!applyScene(sc)) alert('That section could not be used.'); else saveLocal(); },
+    });
+  });
+})();
+</script>
 </body>
 </html>

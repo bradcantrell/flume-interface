@@ -51,6 +51,15 @@ const SCENES = {
 
 (async () => {
   const which = process.argv[2] || 'jump', out = process.argv[3], secs = +(process.argv[4] || 12), fps = +(process.argv[5] || 30);
+  // SCENEFILE: a scene.json saved from the page (or made by section.js from an imported section), as scene 'file':
+  // its bed as sediment, its domain, scale and model settings, the whole flume in view
+  if (which === 'file') {
+    const sc = JSON.parse(fs.readFileSync(process.env.SCENEFILE, 'utf8')), pts = sc.bed.pts, field = sc.domain.scale === 'field';
+    const bedAt = (x) => { for (let j = 1; j < pts.length; j++) if (x <= pts[j][0]) { const a = pts[j - 1], b = pts[j]; return a[1] + (x - a[0]) / Math.max(b[0] - a[0], 1e-9) * (b[1] - a[1]); } return pts[pts.length - 1][1]; };
+    const ve = Math.max(1, Math.round(sc.domain.L / sc.domain.H / 4));
+    SCENES.file = { L: sc.domain.L, H: sc.domain.H, dx: (field ? 0.2 : 0.01) * ({ draft: 2, normal: 1.4, fine: 1 }[sc.domain.res] || 1.4), cls: sc.bed.cls | 0, scale: field ? 'field' : 'lab',
+      p: Object.assign({}, sc.model || {}), paint: (x, z) => (z < bedAt(x) ? 4 : 0), view: { x0: 0, z0: 0, L: sc.domain.L, ve, H: Math.round(1600 * sc.domain.H * ve / sc.domain.L) } };
+  }
   const S = SCENES[which]; fs.mkdirSync(out, { recursive: true });
   if (process.env.VIEWJSON) fs.writeFileSync(process.env.VIEWJSON, JSON.stringify(Object.assign({ crests: S.crests || [] }, S.view)));
   const { create, globals } = await import('webgpu'); Object.assign(globalThis, globals);
@@ -75,7 +84,7 @@ const SCENES = {
   cover(S.paint, r);
   if (process.env.CUT === '0') M.cutCells = false;
   if (process.env.BUB === '1') M.bubbles = true;   // closed air pockets rise out as bubbles (off by default)
-  M.setScale('lab'); Object.assign(M.p, S.p);
+  M.setScale(S.scale || 'lab'); Object.assign(M.p, S.p);
   if (process.env.SED) { M.p.sediment = process.env.SED !== '0'; if (+process.env.SED > 1) M.p.morfac = +process.env.SED; }   // the moving bed on (SED=1), or on with this bed speed-up
   M.setGrid({ nx, nz, dx }, r); M.reset();
   // a scene may start from its own water (the dam break: a column held behind a wall that is not there)
