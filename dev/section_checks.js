@@ -3,6 +3,18 @@
 const fs = require('fs'), path = require('path'), vm = require('vm');
 const ROOT = path.join(__dirname, '..');
 const SURFACE = require(path.join(ROOT, 'surface.js')), SEC = require(path.join(ROOT, 'section.js'));
+
+// The importer is sediment-interface's file, vendored by dev/sync_surface.sh: the copy must match its lock.
+{
+  const fs = require('fs'), crypto = require('crypto');
+  const lock = fs.existsSync(path.join(ROOT, 'dev', 'surface.lock')) ? fs.readFileSync(path.join(ROOT, 'dev', 'surface.lock'), 'utf8') : '';
+  const want = (lock.match(/^sha256 ([0-9a-f]{64})/m) || [])[1], commit = ((lock.match(/^commit (\w+)/m) || [])[1] || '').slice(0, 7);
+  const body = fs.readFileSync(path.join(ROOT, 'surface.js'), 'utf8').split('\n').slice(2).join('\n');
+  const got = crypto.createHash('sha256').update(body).digest('hex');
+  const ok = !!want && got === want;
+  console.log((ok ? '  PASS  ' : '  FAIL  ') + 'the vendored importer matches dev/surface.lock  — ' + (ok ? 'sediment-interface ' + commit : 'edited here or no lock: change it in sediment-interface, then bash dev/sync_surface.sh'));
+  if (!ok) process.exitCode = 1;
+}
 let failures = 0, passes = 0;
 const check = (ok, label, detail) => { console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? '  — ' + detail : ''}`); ok ? passes++ : failures++; };
 // the interface's own test of a scene, taken from index.html

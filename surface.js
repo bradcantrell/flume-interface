@@ -1,5 +1,5 @@
 // Vendored from bradcantrell/sediment-interface (surface.js), where it is changed and checked (dev/surface_checks.js).
-// Copied 2026-12-11. The flume uses parseOBJ, heightGrid and section.
+// Written by dev/sync_surface.sh. Do not edit. The flume uses parseOBJ, heightGrid and section.
 // Imported surfaces: a mesh modelled in Rhino or Blender, read from an OBJ file and turned into a grid of
 // heights the models can run on (Brad 2026-12-10). Stage 1: this file stands alone, no page loads it yet.
 //
