@@ -4,7 +4,8 @@
 // heights the models can run on (Brad 2026-12-10). Stage 1: this file stands alone, no page loads it yet.
 //
 //   const model = SURFACE.parseOBJ(text, { up: 'auto' | 'z' | 'y', scale: 1 })
-//     -> { groups: [{ name, tris: Float64Array (9 numbers a triangle: x y z, three times), bounds }],
+//     -> { groups: [{ name, tris: Float64Array (9 numbers a triangle: x y z, three times), bounds,
+//                     edges: Uint8Array (a triangle's edges that are edges of the modelled face) }],
 //          bounds: { min: [x, y, z], max: [x, y, z] }, up: 'z' | 'y' (what the file was read as),
 //          counts: { vertices, triangles, skipped } }
 //   const grid = SURFACE.heightGrid(model, window, nx, ny, { groups: ['terrain'] })
@@ -45,7 +46,7 @@ const SURFACE = (() => {
     const V = [];                                  // x, y, z as written
     const groups = new Map(), curves = new Map();
     let cur = null, curName = null, skipped = 0;
-    const group = (name) => { if (!groups.has(name)) { groups.set(name, []); curves.set(name, []); } cur = groups.get(name); curName = name; };
+    const group = (name) => { if (!groups.has(name)) { const a = []; a.fl = []; groups.set(name, a); curves.set(name, []); } cur = groups.get(name); curName = name; };
     const lines = text.split(/\r?\n/);
     for (let n = 0; n < lines.length; n++) {
       let ln = lines[n];
@@ -64,7 +65,9 @@ const SURFACE = (() => {
         }
         if (idx.length < 3) { skipped++; continue; }
         if (!cur) group('default');
-        for (let q = 1; q + 1 < idx.length; q++) cur.push(idx[0], idx[q], idx[q + 1]);   // a fan: quads and n-gons
+        // a fan: quads and n-gons. Which of each triangle's three edges are edges of the face as it was modelled
+        // (bit 1 the first, 2 the second, 4 the third): the fan's own diagonals are not, and are left out of the wireframe.
+        for (let q = 1; q + 1 < idx.length; q++) { cur.push(idx[0], idx[q], idx[q + 1]); cur.fl.push((q === 1 ? 1 : 0) | 2 | (q + 2 === idx.length ? 4 : 0)); }
       } else if (c0 === 108 && ln.charCodeAt(1) === 32) {          // 'l ': a curve, as the vertices along it
         const p = ln.trim().split(/\s+/);
         if (!cur) group('default');
@@ -86,7 +89,7 @@ const SURFACE = (() => {
       if (!idx.length && !cv.length) continue;
       const pts = new Float64Array(cv.length * 3);
       for (let q = 0; q < cv.length; q++) { const t = cv[q] * 3; pts[q * 3] = X(t); pts[q * 3 + 1] = Y(t); pts[q * 3 + 2] = Z(t); }
-      if (!idx.length) { out.push({ name, tris: new Float64Array(0), pts, bounds: null }); continue; }     // curves only: not ground, and not in the model's bounds
+      if (!idx.length) { out.push({ name, tris: new Float64Array(0), edges: new Uint8Array(0), pts, bounds: null }); continue; }     // curves only: not ground, and not in the model's bounds
       const tris = new Float64Array(idx.length * 3), b = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
       for (let q = 0; q < idx.length; q++) {
         const s = idx[q] * 3, p = [X(s), Y(s), Z(s)];
@@ -95,7 +98,7 @@ const SURFACE = (() => {
       }
       for (let a = 0; a < 3; a++) { if (b.min[a] < all.min[a]) all.min[a] = b.min[a]; if (b.max[a] > all.max[a]) all.max[a] = b.max[a]; }
       nTri += idx.length / 3;
-      out.push({ name, tris, pts, bounds: b });
+      out.push({ name, tris, edges: Uint8Array.from(idx.fl), pts, bounds: b });
     }
     return { groups: out, bounds: all, up, counts: { vertices: V.length / 3, triangles: nTri, skipped } };
   }
@@ -177,6 +180,42 @@ const SURFACE = (() => {
     return out;
   }
 
+  // The mesh as it was modelled, seen from above inside a site window: the edges of its faces as line segments
+  // in the window's own metres (u from the west edge, v from the north edge), four numbers a segment. The ground
+  // groups by default. An edge two faces share comes twice. Past opts.max segments (2 million) it stops and
+  // says so (tooMany): a mesh that fine is not drawn line by line.
+  function wireframe(model, win, opts) {
+    opts = opts || {};
+    const names = new Set(opts.groups || terrainGroups(model)), max = opts.max || 2e6;
+    const co = Math.cos(win.rotation || 0), si = Math.sin(win.rotation || 0), L = win.length, Wd = win.width;
+    let cap = 4096, segs = new Float32Array(cap * 4), n = 0, sum = 0, tooMany = false;
+    const P = [0, 0, 0, 0, 0, 0];
+    outer: for (const g of model.groups) {
+      if (!names.has(g.name) || !g.tris.length) continue;
+      const T = g.tris, E = g.edges, nt = T.length / 9;
+      for (let t = 0; t < nt; t++) {
+        const fl = E && E.length === nt ? E[t] : 7; if (!fl) continue;
+        let lo = 0, hi = 0, no = 0, so = 0;
+        for (let k = 0; k < 3; k++) {
+          const dx = T[t * 9 + k * 3] - win.cx, dy = T[t * 9 + k * 3 + 1] - win.cy;
+          const u = dx * co + dy * si + L / 2, v = Wd / 2 - (-dx * si + dy * co);
+          P[k * 2] = u; P[k * 2 + 1] = v;
+          if (u < 0) lo++; else if (u > L) hi++; if (v < 0) no++; else if (v > Wd) so++;
+        }
+        if (lo === 3 || hi === 3 || no === 3 || so === 3) continue;          // wholly off one side of the window
+        for (let k = 0; k < 3; k++) {
+          if (!(fl & (1 << k))) continue;
+          const a = k * 2, b = ((k + 1) % 3) * 2;
+          if (n >= max) { tooMany = true; break outer; }
+          if (n === cap) { cap *= 2; const s2 = new Float32Array(cap * 4); s2.set(segs); segs = s2; }
+          segs[n * 4] = P[a]; segs[n * 4 + 1] = P[a + 1]; segs[n * 4 + 2] = P[b]; segs[n * 4 + 3] = P[b + 1];
+          sum += Math.hypot(P[b] - P[a], P[b + 1] - P[a + 1]); n++;
+        }
+      }
+    }
+    return { segs: segs.subarray(0, n * 4), n, meanLength: n ? sum / n : 0, tooMany };
+  }
+
   // the names of the groups that are the ground
   function terrainGroups(model) {
     const solid = model.groups.filter(g => g.tris.length && !openingName(g.name));
@@ -219,6 +258,6 @@ const SURFACE = (() => {
     return { s, z: g.z, length };
   }
 
-  return { parseOBJ, fitWindow, heightGrid, openings, openingName, terrainGroups, structures, section };
+  return { parseOBJ, fitWindow, heightGrid, openings, openingName, terrainGroups, structures, section, wireframe };
 })();
 if (typeof module !== 'undefined') module.exports = SURFACE;
