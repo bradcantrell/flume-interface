@@ -1580,6 +1580,7 @@ function onKey(e) {
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
   const k = e.key;
   if ((e.ctrlKey || e.metaKey) && (k === 'z' || k === 'Z')) { e.preventDefault(); undo(); return; }
+  if (e.ctrlKey || e.metaKey) return;      // any other key with Cmd or Ctrl is the browser's or the desktop shell's, not a hotkey (Cmd-R restarted the run)
   if (k === ' ') { e.preventDefault(); setRunning(!running); return; }
   if (k === 'r' || k === 'R') { restart(); return; }
   if (k === 'd' || k === 'D') { setTool('dye'); return; }
